@@ -1,0 +1,299 @@
+from datetime import date
+from typing import Literal
+from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from .database import Base, engine, ensure_dev_schema_updates, get_db
+from .models import Business, Product, ProductSKU, Customer, Supplier
+from .schemas import (
+    ProductCreate, ProductOut, SKUCreate, SKUPriceUpdate, SKUOut,
+    CustomerCreate, CustomerOut, CustomerStatementOut, SupplierCreate, SupplierOut,
+    InventoryTransactionCreate, InventoryTransactionOut,
+    SaleCreate, SaleCancelRequest, SaleReturnRequest, SaleOut, PaymentCreate, PaymentOut,
+    DailySummaryOut,
+)
+from .services import (
+    cancel_sale,
+    create_sale,
+    get_business_or_404,
+    get_customer_statement,
+    get_daily_summary,
+    get_period_summary,
+    get_sale,
+    get_sku_stock_map,
+    list_customers_with_balances,
+    list_inventory_transactions,
+    list_payments,
+    list_sales,
+    record_customer_payment,
+    record_inventory_transaction,
+    return_sale_items,
+    serialize_sku,
+)
+
+app = FastAPI(title="Hariharan Traders API", version="0.3.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Local-development convenience only. Replace with Alembic migrations before deployment.
+@app.on_event("startup")
+def create_tables():
+    Base.metadata.create_all(bind=engine)
+    ensure_dev_schema_updates()
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "hariharan-traders-api"}
+
+@app.post("/businesses/seed-demo")
+def seed_demo(db: Session = Depends(get_db)):
+    existing = db.scalar(select(Business).where(Business.name == "Hariharan Traders"))
+    if existing:
+        return {"business_id": existing.id, "message": "Business already exists"}
+    business = Business(name="Hariharan Traders")
+    db.add(business)
+    db.commit()
+    db.refresh(business)
+    return {"business_id": business.id, "message": "Demo business created"}
+
+@app.post("/businesses/{business_id}/products", response_model=ProductOut)
+def create_product(business_id: int, payload: ProductCreate, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    product = Product(business_id=business_id, **payload.model_dump())
+    db.add(product)
+    db.commit()
+    db.refresh(product)
+    return product
+
+@app.get("/businesses/{business_id}/products", response_model=list[ProductOut])
+def list_products(business_id: int, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    return list(db.scalars(
+        select(Product)
+        .where(Product.business_id == business_id, Product.is_active.is_(True))
+        .order_by(Product.name)
+    ).all())
+
+@app.post("/businesses/{business_id}/skus", response_model=SKUOut)
+def create_sku(business_id: int, payload: SKUCreate, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    product = db.scalar(select(Product).where(
+        Product.id == payload.product_id,
+        Product.business_id == business_id,
+        Product.is_active.is_(True),
+    ))
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found for this business")
+
+    sku = ProductSKU(business_id=business_id, **payload.model_dump())
+    db.add(sku)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="That SKU code already exists for this business")
+    db.refresh(sku)
+    return serialize_sku(sku, product.name, stock_packs=0)
+
+@app.get("/businesses/{business_id}/skus", response_model=list[SKUOut])
+def list_skus(business_id: int, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    rows = db.execute(
+        select(ProductSKU, Product.name)
+        .join(Product, Product.id == ProductSKU.product_id)
+        .where(
+            ProductSKU.business_id == business_id,
+            ProductSKU.is_active.is_(True),
+        )
+        .order_by(Product.name, ProductSKU.pack_size_kg)
+    ).all()
+    stock_map = get_sku_stock_map(db, business_id, [sku.id for sku, _ in rows])
+    return [
+        serialize_sku(sku, product_name, stock_map.get(sku.id, 0))
+        for sku, product_name in rows
+    ]
+
+@app.patch("/businesses/{business_id}/skus/{sku_id}", response_model=SKUOut)
+def update_sku_prices(
+    business_id: int, sku_id: int, payload: SKUPriceUpdate, db: Session = Depends(get_db)
+):
+    get_business_or_404(db, business_id)
+    row = db.execute(
+        select(ProductSKU, Product.name)
+        .join(Product, Product.id == ProductSKU.product_id)
+        .where(
+            ProductSKU.id == sku_id,
+            ProductSKU.business_id == business_id,
+            ProductSKU.is_active.is_(True),
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="SKU not found for this business")
+    sku, product_name = row
+
+    updates = payload.model_dump(exclude_unset=True)
+    for field, value in updates.items():
+        setattr(sku, field, value)
+    db.commit()
+    db.refresh(sku)
+    stock_packs = get_sku_stock_map(db, business_id, [sku.id]).get(sku.id, 0)
+    return serialize_sku(sku, product_name, stock_packs)
+
+@app.post("/businesses/{business_id}/customers", response_model=CustomerOut)
+def create_customer(business_id: int, payload: CustomerCreate, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    customer = Customer(business_id=business_id, **payload.model_dump())
+    db.add(customer)
+    db.commit()
+    db.refresh(customer)
+    return CustomerOut(
+        id=customer.id,
+        name=customer.name,
+        phone=customer.phone,
+        customer_type=customer.customer_type,
+    )
+
+@app.get("/businesses/{business_id}/customers", response_model=list[CustomerOut])
+def list_customers(
+    business_id: int,
+    search: str | None = Query(default=None),
+    limit: int | None = Query(default=None, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return list_customers_with_balances(db, business_id, search=search, limit=limit)
+
+@app.get("/businesses/{business_id}/customers/{customer_id}/statement", response_model=CustomerStatementOut)
+def get_customer_statement_endpoint(
+    business_id: int, customer_id: int, db: Session = Depends(get_db)
+):
+    get_business_or_404(db, business_id)
+    return get_customer_statement(db, business_id, customer_id)
+
+@app.post("/businesses/{business_id}/suppliers", response_model=SupplierOut)
+def create_supplier(business_id: int, payload: SupplierCreate, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    supplier = Supplier(business_id=business_id, **payload.model_dump())
+    db.add(supplier)
+    db.commit()
+    db.refresh(supplier)
+    return supplier
+
+@app.get("/businesses/{business_id}/suppliers", response_model=list[SupplierOut])
+def list_suppliers(business_id: int, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    return list(db.scalars(
+        select(Supplier)
+        .where(Supplier.business_id == business_id, Supplier.is_active.is_(True))
+        .order_by(Supplier.name)
+    ).all())
+
+@app.post("/businesses/{business_id}/inventory/transactions", response_model=InventoryTransactionOut)
+def create_inventory_tx(
+    business_id: int, payload: InventoryTransactionCreate, db: Session = Depends(get_db)
+):
+    get_business_or_404(db, business_id)
+    return record_inventory_transaction(db, business_id, payload)
+
+@app.get("/businesses/{business_id}/inventory/transactions", response_model=list[InventoryTransactionOut])
+def get_inventory_txs(
+    business_id: int,
+    sku_id: int | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return list_inventory_transactions(db, business_id, sku_id=sku_id, limit=limit)
+
+@app.post("/businesses/{business_id}/sales", response_model=SaleOut)
+def create_sale_endpoint(business_id: int, payload: SaleCreate, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    return create_sale(db, business_id, payload)
+
+@app.get("/businesses/{business_id}/sales", response_model=list[SaleOut])
+def list_sales_endpoint(
+    business_id: int,
+    customer_id: int | None = Query(default=None),
+    unpaid_only: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return list_sales(db, business_id, customer_id=customer_id, unpaid_only=unpaid_only, limit=limit)
+
+@app.get("/businesses/{business_id}/sales/{sale_id}", response_model=SaleOut)
+def get_sale_endpoint(business_id: int, sale_id: int, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    return get_sale(db, business_id, sale_id)
+
+@app.post("/businesses/{business_id}/sales/{sale_id}/return", response_model=SaleOut)
+def return_sale_items_endpoint(
+    business_id: int,
+    sale_id: int,
+    payload: SaleReturnRequest,
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return return_sale_items(db, business_id, sale_id, payload)
+
+@app.post("/businesses/{business_id}/sales/{sale_id}/cancel", response_model=SaleOut)
+def cancel_sale_endpoint(
+    business_id: int,
+    sale_id: int,
+    payload: SaleCancelRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return cancel_sale(db, business_id, sale_id, payload or SaleCancelRequest())
+
+@app.get("/businesses/{business_id}/reports/daily-summary", response_model=DailySummaryOut)
+def daily_summary_endpoint(
+    business_id: int,
+    report_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return get_daily_summary(db, business_id, report_date=report_date)
+
+@app.get("/businesses/{business_id}/reports/summary", response_model=DailySummaryOut)
+def period_summary_endpoint(
+    business_id: int,
+    period: Literal["daily", "weekly", "monthly", "custom"] = Query(default="daily"),
+    report_date: date | None = Query(default=None),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return get_period_summary(
+        db,
+        business_id,
+        period=period,
+        report_date=report_date,
+        custom_start_date=start_date,
+        custom_end_date=end_date,
+    )
+
+@app.post("/businesses/{business_id}/payments", response_model=PaymentOut)
+def create_payment_endpoint(business_id: int, payload: PaymentCreate, db: Session = Depends(get_db)):
+    get_business_or_404(db, business_id)
+    return record_customer_payment(db, business_id, payload)
+
+@app.get("/businesses/{business_id}/payments", response_model=list[PaymentOut])
+def list_payments_endpoint(
+    business_id: int,
+    customer_id: int | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return list_payments(db, business_id, customer_id=customer_id, limit=limit)

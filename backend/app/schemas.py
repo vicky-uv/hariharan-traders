@@ -1,0 +1,245 @@
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+
+class ProductCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    variety: str | None = Field(default=None, max_length=100)
+    brand: str | None = Field(default=None, max_length=100)
+
+    @field_validator("name")
+    @classmethod
+    def name_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Product name cannot be blank")
+        return value
+
+class ProductOut(ProductCreate):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    is_active: bool
+
+class SKUCreate(BaseModel):
+    product_id: int
+    sku: str = Field(min_length=1, max_length=60)
+    pack_size_kg: Decimal = Field(gt=0, max_digits=10, decimal_places=3)
+    selling_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    wholesale_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    purchase_cost: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+
+    @field_validator("sku")
+    @classmethod
+    def sku_not_blank(cls, value: str) -> str:
+        value = value.strip().upper()
+        if not value:
+            raise ValueError("SKU code cannot be blank")
+        return value
+
+class SKUPriceUpdate(BaseModel):
+    selling_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    wholesale_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    purchase_cost: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+
+class SKUOut(BaseModel):
+    id: int
+    product_id: int
+    product_name: str
+    sku: str
+    pack_size_kg: Decimal
+    selling_price: Decimal | None
+    wholesale_price: Decimal | None
+    purchase_cost: Decimal | None
+    stock_packs: int = 0
+    stock_kg: Decimal = Decimal("0.000")
+    is_active: bool
+
+class CustomerCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    phone: str | None = Field(default=None, max_length=25)
+    customer_type: Literal["retail", "wholesale"] = "retail"
+
+    @field_validator("name")
+    @classmethod
+    def customer_name_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Customer name cannot be blank")
+        return value
+
+class CustomerOut(CustomerCreate):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    total_billed: Decimal = Decimal("0.00")
+    total_paid: Decimal = Decimal("0.00")
+    outstanding_balance: Decimal = Decimal("0.00")
+
+class SupplierCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    phone: str | None = Field(default=None, max_length=25)
+
+    @field_validator("name")
+    @classmethod
+    def supplier_name_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Supplier name cannot be blank")
+        return value
+
+class SupplierOut(SupplierCreate):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    is_active: bool
+
+class InventoryTransactionCreate(BaseModel):
+    sku_id: int
+    transaction_type: Literal["purchase_in", "opening_stock", "adjustment_in", "adjustment_out"]
+    quantity_packs: int = Field(gt=0)
+    supplier_id: int | None = None
+    unit_cost: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    note: str | None = Field(default=None, max_length=500)
+
+class InventoryTransactionOut(BaseModel):
+    id: int
+    sku_id: int
+    sku: str
+    product_name: str
+    pack_size_kg: Decimal
+    supplier_id: int | None
+    supplier_name: str | None
+    transaction_type: str
+    quantity_change_packs: int
+    weight_change_kg: Decimal
+    unit_cost: Decimal | None
+    reference_type: str | None
+    reference_id: int | None
+    note: str | None
+    created_at: datetime
+
+class SaleItemCreate(BaseModel):
+    sku_id: int
+    quantity_packs: int = Field(gt=0)
+    unit_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+
+class SaleCreate(BaseModel):
+    customer_id: int | None = None
+    walk_in_name: str | None = Field(default=None, max_length=150)
+    walk_in_phone: str | None = Field(default=None, max_length=25)
+    channel: Literal["in_store", "website"] = "in_store"
+    items: list[SaleItemCreate] = Field(min_length=1)
+    discount_amount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2)
+    extra_charges: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2)
+    extra_charges_label: str | None = Field(default=None, max_length=100)
+    paid_amount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2)
+    payment_method: Literal["cash", "upi", "card", "bank_transfer"] = "cash"
+    payment_reference: str | None = Field(default=None, max_length=100)
+    notes: str | None = Field(default=None, max_length=500)
+
+class SaleItemOut(BaseModel):
+    id: int
+    sku_id: int
+    sku: str
+    product_name: str
+    pack_size_kg: Decimal
+    quantity_packs: int
+    returned_packs: int
+    net_packs: int
+    total_kg: Decimal
+    unit_price: Decimal
+    line_total: Decimal
+
+class SaleOut(BaseModel):
+    id: int
+    bill_number: str
+    customer_id: int | None
+    customer_name: str | None
+    customer_type: str | None
+    walk_in_name: str | None = None
+    walk_in_phone: str | None = None
+    channel: str
+    status: str
+    payment_status: Literal["paid", "partial", "credit", "cancelled"]
+    subtotal_amount: Decimal
+    discount_amount: Decimal
+    extra_charges: Decimal
+    extra_charges_label: str | None
+    total_amount: Decimal
+    returned_amount: Decimal
+    net_total: Decimal
+    paid_amount: Decimal
+    balance_due: Decimal
+    notes: str | None
+    created_at: datetime
+    items: list[SaleItemOut]
+
+class SaleReturnItemCreate(BaseModel):
+    sale_item_id: int
+    quantity_packs: int = Field(gt=0)
+
+class SaleReturnRequest(BaseModel):
+    items: list[SaleReturnItemCreate] = Field(min_length=1)
+    reason: str | None = Field(default=None, max_length=300)
+    refund_method: Literal["cash", "upi", "card", "bank_transfer"] | None = None
+
+class SaleCancelRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=300)
+    refund_method: Literal["cash", "upi", "card", "bank_transfer"] | None = None
+
+class DailySummaryOut(BaseModel):
+    period: Literal["daily", "weekly", "monthly", "custom"] = "daily"
+    report_date: date
+    start_date: date
+    end_date: date
+    bills_count: int
+    cancelled_count: int
+    total_sales_amount: Decimal
+    total_packs_sold: int
+    total_kg_sold: Decimal
+    cash_collected: Decimal
+    upi_collected: Decimal
+    card_collected: Decimal
+    bank_transfer_collected: Decimal
+    total_collected: Decimal
+    new_credit_given: Decimal
+    estimated_cost: Decimal
+    estimated_profit: Decimal
+    items_missing_cost_count: int
+    low_stock_skus: list[SKUOut]
+
+class PaymentCreate(BaseModel):
+    customer_id: int
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    method: Literal["cash", "upi", "card", "bank_transfer"] = "cash"
+    sale_id: int | None = None
+    reference: str | None = Field(default=None, max_length=100)
+    notes: str | None = Field(default=None, max_length=500)
+
+class PaymentAllocationOut(BaseModel):
+    sale_id: int
+    bill_number: str
+    amount: Decimal
+
+class PaymentOut(BaseModel):
+    id: int
+    customer_id: int | None
+    customer_name: str | None
+    amount: Decimal
+    method: str
+    reference: str | None
+    notes: str | None
+    created_at: datetime
+    allocations: list[PaymentAllocationOut]
+
+class CustomerStatementEntry(BaseModel):
+    entry_type: Literal["bill", "payment", "refund", "cancelled_bill"]
+    date: datetime
+    reference: str
+    description: str
+    debit: Decimal
+    credit: Decimal
+    running_balance: Decimal
+
+class CustomerStatementOut(BaseModel):
+    customer: CustomerOut
+    entries: list[CustomerStatementEntry]

@@ -1,0 +1,1179 @@
+import calendar
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from fastapi import HTTPException
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, selectinload
+
+from .models import (
+    Business,
+    Customer,
+    InventoryTransaction,
+    Payment,
+    PaymentAllocation,
+    Product,
+    ProductSKU,
+    Sale,
+    SaleItem,
+    Supplier,
+)
+from .schemas import (
+    CustomerOut,
+    CustomerStatementEntry,
+    CustomerStatementOut,
+    DailySummaryOut,
+    InventoryTransactionCreate,
+    InventoryTransactionOut,
+    PaymentAllocationOut,
+    PaymentCreate,
+    PaymentOut,
+    SKUOut,
+    SaleCancelRequest,
+    SaleCreate,
+    SaleItemOut,
+    SaleOut,
+    SaleReturnRequest,
+)
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def get_business_or_404(db: Session, business_id: int) -> Business:
+    business = db.get(Business, business_id)
+    if not business:
+        raise HTTPException(status_code=404, detail="Business not found")
+    return business
+
+
+def get_sku_stock_map(db: Session, business_id: int, sku_ids: list[int] | None = None) -> dict[int, int]:
+    stmt = (
+        select(
+            InventoryTransaction.sku_id,
+            func.coalesce(func.sum(InventoryTransaction.quantity_change_packs), 0),
+        )
+        .where(InventoryTransaction.business_id == business_id)
+        .group_by(InventoryTransaction.sku_id)
+    )
+    if sku_ids is not None:
+        if not sku_ids:
+            return {}
+        stmt = stmt.where(InventoryTransaction.sku_id.in_(sku_ids))
+    return {sku_id: int(total) for sku_id, total in db.execute(stmt).all()}
+
+
+def serialize_sku(sku: ProductSKU, product_name: str, stock_packs: int) -> SKUOut:
+    stock_kg = (Decimal(stock_packs) * sku.pack_size_kg).quantize(Decimal("0.001"))
+    return SKUOut(
+        id=sku.id,
+        product_id=sku.product_id,
+        product_name=product_name,
+        sku=sku.sku,
+        pack_size_kg=sku.pack_size_kg,
+        selling_price=sku.selling_price,
+        wholesale_price=sku.wholesale_price,
+        purchase_cost=sku.purchase_cost,
+        stock_packs=stock_packs,
+        stock_kg=stock_kg,
+        is_active=sku.is_active,
+    )
+
+
+def list_customers_with_balances(
+    db: Session,
+    business_id: int,
+    search: str | None = None,
+    limit: int | None = None,
+) -> list[CustomerOut]:
+    stmt = (
+        select(Customer)
+        .where(Customer.business_id == business_id, Customer.is_active.is_(True))
+        .order_by(Customer.name)
+    )
+    cleaned_search = search.strip() if search else ""
+    if cleaned_search:
+        pattern = f"%{cleaned_search}%"
+        stmt = stmt.where(
+            or_(Customer.name.ilike(pattern), Customer.phone.ilike(pattern))
+        )
+    if limit is not None:
+        stmt = stmt.limit(limit)
+
+    customers = list(db.scalars(stmt).all())
+    if not customers:
+        return []
+
+    customer_ids = [c.id for c in customers]
+    billed_rows = db.execute(
+        select(
+            Sale.customer_id,
+            func.coalesce(func.sum(Sale.total_amount - Sale.returned_amount), 0),
+        )
+        .where(
+            Sale.business_id == business_id,
+            Sale.customer_id.in_(customer_ids),
+            Sale.status != "cancelled",
+        )
+        .group_by(Sale.customer_id)
+    ).all()
+    billed_map = {cid: Decimal(total) for cid, total in billed_rows}
+
+    paid_rows = db.execute(
+        select(Payment.customer_id, func.coalesce(func.sum(Payment.amount), 0))
+        .where(
+            Payment.business_id == business_id,
+            Payment.customer_id.in_(customer_ids),
+        )
+        .group_by(Payment.customer_id)
+    ).all()
+    paid_map = {cid: Decimal(total) for cid, total in paid_rows}
+
+    result: list[CustomerOut] = []
+    for c in customers:
+        billed = billed_map.get(c.id, Decimal("0.00")).quantize(Decimal("0.01"))
+        paid = paid_map.get(c.id, Decimal("0.00")).quantize(Decimal("0.01"))
+        result.append(
+            CustomerOut(
+                id=c.id,
+                name=c.name,
+                phone=c.phone,
+                customer_type=c.customer_type,
+                total_billed=billed,
+                total_paid=paid,
+                outstanding_balance=(billed - paid).quantize(Decimal("0.01")),
+            )
+        )
+    return result
+
+
+def record_inventory_transaction(
+    db: Session, business_id: int, payload: InventoryTransactionCreate
+) -> InventoryTransactionOut:
+    sku_row = db.execute(
+        select(ProductSKU, Product.name)
+        .join(Product, Product.id == ProductSKU.product_id)
+        .where(
+            ProductSKU.id == payload.sku_id,
+            ProductSKU.business_id == business_id,
+            ProductSKU.is_active.is_(True),
+        )
+        .with_for_update()
+    ).first()
+    if not sku_row:
+        raise HTTPException(status_code=404, detail="SKU not found for this business")
+    sku, product_name = sku_row
+
+    supplier_name: str | None = None
+    if payload.supplier_id is not None:
+        supplier = db.scalar(
+            select(Supplier).where(
+                Supplier.id == payload.supplier_id,
+                Supplier.business_id == business_id,
+                Supplier.is_active.is_(True),
+            )
+        )
+        if not supplier:
+            raise HTTPException(status_code=404, detail="Supplier not found for this business")
+        supplier_name = supplier.name
+
+    change_packs = (
+        -payload.quantity_packs
+        if payload.transaction_type == "adjustment_out"
+        else payload.quantity_packs
+    )
+
+    if change_packs < 0:
+        current_stock = get_sku_stock_map(db, business_id, [sku.id]).get(sku.id, 0)
+        if current_stock + change_packs < 0:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Insufficient stock for {sku.sku}: available {current_stock} packs, requested reduction {payload.quantity_packs} packs",
+            )
+
+    ref_type = "purchase" if payload.transaction_type == "purchase_in" else "adjustment"
+    tx = InventoryTransaction(
+        business_id=business_id,
+        sku_id=sku.id,
+        supplier_id=payload.supplier_id,
+        transaction_type=payload.transaction_type,
+        quantity_change_packs=change_packs,
+        unit_cost=payload.unit_cost,
+        reference_type=ref_type,
+        note=payload.note.strip() if payload.note else None,
+    )
+    db.add(tx)
+    db.commit()
+    db.refresh(tx)
+
+    weight_change = (Decimal(tx.quantity_change_packs) * sku.pack_size_kg).quantize(Decimal("0.001"))
+    return InventoryTransactionOut(
+        id=tx.id,
+        sku_id=tx.sku_id,
+        sku=sku.sku,
+        product_name=product_name,
+        pack_size_kg=sku.pack_size_kg,
+        supplier_id=tx.supplier_id,
+        supplier_name=supplier_name,
+        transaction_type=tx.transaction_type,
+        quantity_change_packs=tx.quantity_change_packs,
+        weight_change_kg=weight_change,
+        unit_cost=tx.unit_cost,
+        reference_type=tx.reference_type,
+        reference_id=tx.reference_id,
+        note=tx.note,
+        created_at=tx.created_at,
+    )
+
+
+def list_inventory_transactions(
+    db: Session, business_id: int, sku_id: int | None = None, limit: int = 100
+) -> list[InventoryTransactionOut]:
+    stmt = (
+        select(InventoryTransaction, ProductSKU, Product.name, Supplier.name)
+        .join(ProductSKU, ProductSKU.id == InventoryTransaction.sku_id)
+        .join(Product, Product.id == ProductSKU.product_id)
+        .outerjoin(Supplier, Supplier.id == InventoryTransaction.supplier_id)
+        .where(InventoryTransaction.business_id == business_id)
+        .order_by(InventoryTransaction.created_at.desc(), InventoryTransaction.id.desc())
+        .limit(limit)
+    )
+    if sku_id is not None:
+        stmt = stmt.where(InventoryTransaction.sku_id == sku_id)
+
+    rows = db.execute(stmt).all()
+    return [
+        InventoryTransactionOut(
+            id=tx.id,
+            sku_id=tx.sku_id,
+            sku=sku.sku,
+            product_name=product_name,
+            pack_size_kg=sku.pack_size_kg,
+            supplier_id=tx.supplier_id,
+            supplier_name=supplier_name,
+            transaction_type=tx.transaction_type,
+            quantity_change_packs=tx.quantity_change_packs,
+            weight_change_kg=(Decimal(tx.quantity_change_packs) * sku.pack_size_kg).quantize(Decimal("0.001")),
+            unit_cost=tx.unit_cost,
+            reference_type=tx.reference_type,
+            reference_id=tx.reference_id,
+            note=tx.note,
+            created_at=tx.created_at,
+        )
+        for tx, sku, product_name, supplier_name in rows
+    ]
+
+
+def _serialize_sales(db: Session, business_id: int, sales: list[Sale]) -> list[SaleOut]:
+    if not sales:
+        return []
+
+    customer_ids = {s.customer_id for s in sales if s.customer_id is not None}
+    customer_map: dict[int, Customer] = {}
+    if customer_ids:
+        for c in db.scalars(select(Customer).where(Customer.id.in_(customer_ids))).all():
+            customer_map[c.id] = c
+
+    sku_ids = {item.sku_id for s in sales for item in s.items}
+    sku_info: dict[int, tuple[ProductSKU, str]] = {}
+    if sku_ids:
+        rows = db.execute(
+            select(ProductSKU, Product.name)
+            .join(Product, Product.id == ProductSKU.product_id)
+            .where(ProductSKU.id.in_(sku_ids))
+        ).all()
+        sku_info = {sku.id: (sku, pname) for sku, pname in rows}
+
+    result: list[SaleOut] = []
+    for sale in sales:
+        subtotal = Decimal(sale.subtotal_amount or sale.total_amount).quantize(Decimal("0.01"))
+        discount = Decimal(sale.discount_amount or 0).quantize(Decimal("0.01"))
+        extra = Decimal(sale.extra_charges or 0).quantize(Decimal("0.01"))
+        total = Decimal(sale.total_amount).quantize(Decimal("0.01"))
+        returned = Decimal(sale.returned_amount or 0).quantize(Decimal("0.01"))
+
+        if sale.status == "cancelled":
+            net_total = Decimal("0.00")
+            paid = Decimal("0.00")
+            balance = Decimal("0.00")
+            payment_status = "cancelled"
+        else:
+            net_total = max(Decimal("0.00"), (total - returned).quantize(Decimal("0.01")))
+            paid = sum((a.amount for a in sale.allocations), Decimal("0.00")).quantize(Decimal("0.01"))
+            balance = max(Decimal("0.00"), (net_total - paid).quantize(Decimal("0.01")))
+            if balance == Decimal("0.00"):
+                payment_status = "paid"
+            elif paid > Decimal("0.00"):
+                payment_status = "partial"
+            else:
+                payment_status = "credit"
+
+        customer = customer_map.get(sale.customer_id) if sale.customer_id else None
+        items_out: list[SaleItemOut] = []
+        for item in sale.items:
+            sku, pname = sku_info[item.sku_id]
+            returned_packs = int(item.returned_packs or 0)
+            net_packs = max(0, int(item.quantity_packs) - returned_packs)
+            items_out.append(
+                SaleItemOut(
+                    id=item.id,
+                    sku_id=item.sku_id,
+                    sku=sku.sku,
+                    product_name=pname,
+                    pack_size_kg=sku.pack_size_kg,
+                    quantity_packs=item.quantity_packs,
+                    returned_packs=returned_packs,
+                    net_packs=net_packs,
+                    total_kg=(Decimal(net_packs) * sku.pack_size_kg).quantize(Decimal("0.001")),
+                    unit_price=Decimal(item.unit_price).quantize(Decimal("0.01")),
+                    line_total=Decimal(item.line_total).quantize(Decimal("0.01")),
+                )
+            )
+
+        result.append(
+            SaleOut(
+                id=sale.id,
+                bill_number=sale.bill_number or f"HT-{sale.id:05d}",
+                customer_id=sale.customer_id,
+                customer_name=customer.name if customer else None,
+                customer_type=customer.customer_type if customer else None,
+                walk_in_name=sale.walk_in_name,
+                walk_in_phone=sale.walk_in_phone,
+                channel=sale.channel,
+                status=sale.status,
+                payment_status=payment_status,
+                subtotal_amount=subtotal,
+                discount_amount=discount,
+                extra_charges=extra,
+                extra_charges_label=sale.extra_charges_label,
+                total_amount=total,
+                returned_amount=returned,
+                net_total=net_total,
+                paid_amount=paid,
+                balance_due=balance,
+                notes=sale.notes,
+                created_at=sale.created_at,
+                items=items_out,
+            )
+        )
+    return result
+
+
+def create_sale(db: Session, business_id: int, payload: SaleCreate) -> SaleOut:
+    customer: Customer | None = None
+    if payload.customer_id is not None:
+        customer = db.scalar(
+            select(Customer).where(
+                Customer.id == payload.customer_id,
+                Customer.business_id == business_id,
+                Customer.is_active.is_(True),
+            )
+        )
+        if not customer:
+            raise HTTPException(status_code=404, detail="Customer not found for this business")
+
+    requested_sku_ids = sorted({item.sku_id for item in payload.items})
+    locked_rows = db.execute(
+        select(ProductSKU, Product.name)
+        .join(Product, Product.id == ProductSKU.product_id)
+        .where(
+            ProductSKU.business_id == business_id,
+            ProductSKU.id.in_(requested_sku_ids),
+            ProductSKU.is_active.is_(True),
+        )
+        .order_by(ProductSKU.id)
+        .with_for_update()
+    ).all()
+    sku_map = {sku.id: (sku, pname) for sku, pname in locked_rows}
+
+    missing_ids = [sid for sid in requested_sku_ids if sid not in sku_map]
+    if missing_ids:
+        raise HTTPException(status_code=404, detail=f"SKU(s) not found: {missing_ids}")
+
+    # Aggregate quantities per SKU so duplicate lines cannot bypass stock validation
+    qty_by_sku: dict[int, int] = {}
+    for item in payload.items:
+        qty_by_sku[item.sku_id] = qty_by_sku.get(item.sku_id, 0) + item.quantity_packs
+
+    stock_map = get_sku_stock_map(db, business_id, requested_sku_ids)
+    for sid, needed_qty in qty_by_sku.items():
+        available = stock_map.get(sid, 0)
+        if available < needed_qty:
+            sku_code = sku_map[sid][0].sku
+            raise HTTPException(
+                status_code=409,
+                detail=f"Insufficient stock for {sku_code}: available {available} packs, requested {needed_qty} packs",
+            )
+
+    is_wholesale = customer is not None and customer.customer_type == "wholesale"
+    resolved_items: list[tuple[int, int, Decimal, Decimal]] = []
+    subtotal_amount = Decimal("0.00")
+
+    for item in payload.items:
+        sku, _ = sku_map[item.sku_id]
+        if item.unit_price is not None:
+            unit_price = item.unit_price
+        elif is_wholesale and sku.wholesale_price is not None:
+            unit_price = sku.wholesale_price
+        elif sku.selling_price is not None:
+            unit_price = sku.selling_price
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No selling price configured for {sku.sku}; provide a unit price on the bill",
+            )
+        unit_price = Decimal(unit_price).quantize(Decimal("0.01"))
+        line_total = (Decimal(item.quantity_packs) * unit_price).quantize(Decimal("0.01"))
+        subtotal_amount += line_total
+        resolved_items.append((item.sku_id, item.quantity_packs, unit_price, line_total))
+
+    discount_amount = Decimal(payload.discount_amount).quantize(Decimal("0.01"))
+    extra_charges = Decimal(payload.extra_charges).quantize(Decimal("0.01"))
+    if discount_amount > subtotal_amount:
+        raise HTTPException(status_code=400, detail="Discount cannot exceed item subtotal")
+
+    total_amount = (subtotal_amount - discount_amount + extra_charges).quantize(Decimal("0.01"))
+    paid_amount = Decimal(payload.paid_amount).quantize(Decimal("0.01"))
+    if paid_amount > total_amount:
+        raise HTTPException(status_code=400, detail="Paid amount cannot exceed total bill amount")
+    if paid_amount < total_amount and customer is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Select a customer for credit or partial-payment bills",
+        )
+
+    sale = Sale(
+        business_id=business_id,
+        customer_id=customer.id if customer else None,
+        walk_in_name=(
+            payload.walk_in_name.strip()
+            if customer is None and payload.walk_in_name and payload.walk_in_name.strip()
+            else None
+        ),
+        walk_in_phone=(
+            payload.walk_in_phone.strip()
+            if customer is None and payload.walk_in_phone and payload.walk_in_phone.strip()
+            else None
+        ),
+        channel=payload.channel,
+        status="confirmed",
+        subtotal_amount=subtotal_amount,
+        discount_amount=discount_amount,
+        extra_charges=extra_charges,
+        extra_charges_label=(
+            payload.extra_charges_label.strip() if payload.extra_charges_label else None
+        ),
+        total_amount=total_amount,
+        notes=payload.notes.strip() if payload.notes else None,
+    )
+    db.add(sale)
+    db.flush()
+    sale.bill_number = f"HT-{sale.id:05d}"
+
+    for sku_id, qty, unit_price, line_total in resolved_items:
+        db.add(
+            SaleItem(
+                sale_id=sale.id,
+                sku_id=sku_id,
+                quantity_packs=qty,
+                unit_price=unit_price,
+                line_total=line_total,
+            )
+        )
+        db.add(
+            InventoryTransaction(
+                business_id=business_id,
+                sku_id=sku_id,
+                transaction_type="sale_out",
+                quantity_change_packs=-qty,
+                reference_type="sale",
+                reference_id=sale.id,
+                note=f"Bill {sale.bill_number}",
+            )
+        )
+
+    if paid_amount > Decimal("0.00"):
+        payment = Payment(
+            business_id=business_id,
+            customer_id=customer.id if customer else None,
+            amount=paid_amount,
+            method=payload.payment_method,
+            reference=payload.payment_reference.strip() if payload.payment_reference else None,
+            notes=f"Payment at billing for {sale.bill_number}",
+        )
+        db.add(payment)
+        db.flush()
+        db.add(
+            PaymentAllocation(
+                business_id=business_id,
+                payment_id=payment.id,
+                sale_id=sale.id,
+                amount=paid_amount,
+            )
+        )
+
+    db.commit()
+    loaded_sale = db.scalar(
+        select(Sale)
+        .options(selectinload(Sale.items), selectinload(Sale.allocations))
+        .where(Sale.id == sale.id)
+    )
+    return _serialize_sales(db, business_id, [loaded_sale])[0]
+
+
+def list_sales(
+    db: Session,
+    business_id: int,
+    customer_id: int | None = None,
+    unpaid_only: bool = False,
+    limit: int = 100,
+) -> list[SaleOut]:
+    stmt = (
+        select(Sale)
+        .options(selectinload(Sale.items), selectinload(Sale.allocations))
+        .where(Sale.business_id == business_id)
+        .order_by(Sale.created_at.desc(), Sale.id.desc())
+        .limit(limit)
+    )
+    if customer_id is not None:
+        stmt = stmt.where(Sale.customer_id == customer_id)
+
+    sales = list(db.scalars(stmt).all())
+    serialized = _serialize_sales(db, business_id, sales)
+    if unpaid_only:
+        serialized = [s for s in serialized if s.balance_due > Decimal("0.00")]
+    return serialized
+
+
+def get_sale(db: Session, business_id: int, sale_id: int) -> SaleOut:
+    sale = db.scalar(
+        select(Sale)
+        .options(selectinload(Sale.items), selectinload(Sale.allocations))
+        .where(Sale.id == sale_id, Sale.business_id == business_id)
+    )
+    if not sale:
+        raise HTTPException(status_code=404, detail="Bill not found")
+    return _serialize_sales(db, business_id, [sale])[0]
+
+
+def return_sale_items(
+    db: Session, business_id: int, sale_id: int, payload: SaleReturnRequest
+) -> SaleOut:
+    sale = db.scalar(
+        select(Sale)
+        .options(selectinload(Sale.items), selectinload(Sale.allocations))
+        .where(Sale.id == sale_id, Sale.business_id == business_id)
+        .with_for_update()
+    )
+    if not sale:
+        raise HTTPException(status_code=404, detail="Bill not found")
+    if sale.status == "cancelled":
+        raise HTTPException(status_code=409, detail="Cancelled bills cannot accept partial returns")
+
+    item_map = {item.id: item for item in sale.items}
+    qty_by_item_id: dict[int, int] = {}
+    for req in payload.items:
+        if req.sale_item_id not in item_map:
+            raise HTTPException(status_code=404, detail=f"Sale item {req.sale_item_id} not found on this bill")
+        qty_by_item_id[req.sale_item_id] = qty_by_item_id.get(req.sale_item_id, 0) + req.quantity_packs
+
+    for item_id, req_qty in qty_by_item_id.items():
+        item = item_map[item_id]
+        returnable = int(item.quantity_packs) - int(item.returned_packs or 0)
+        if req_qty > returnable:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot return {req_qty} packs for item #{item.id}; only {returnable} packs remaining",
+            )
+
+    sku_ids = sorted({item_map[iid].sku_id for iid in qty_by_item_id})
+    db.scalars(
+        select(ProductSKU)
+        .where(ProductSKU.business_id == business_id, ProductSKU.id.in_(sku_ids))
+        .order_by(ProductSKU.id)
+        .with_for_update()
+    ).all()
+
+    bill_number = sale.bill_number or f"HT-{sale.id:05d}"
+    reason = payload.reason.strip() if payload.reason else None
+    tx_note = f"Partial return on {bill_number}" + (f" ({reason})" if reason else "")
+
+    raw_return_value = Decimal("0.00")
+    for item_id, req_qty in qty_by_item_id.items():
+        item = item_map[item_id]
+        item.returned_packs = int(item.returned_packs or 0) + req_qty
+        raw_return_value += (Decimal(req_qty) * Decimal(item.unit_price)).quantize(Decimal("0.01"))
+        db.add(
+            InventoryTransaction(
+                business_id=business_id,
+                sku_id=item.sku_id,
+                transaction_type="sale_return_in",
+                quantity_change_packs=req_qty,
+                reference_type="sale_return",
+                reference_id=sale.id,
+                note=tx_note,
+            )
+        )
+
+    current_returned = Decimal(sale.returned_amount or 0).quantize(Decimal("0.01"))
+    remaining_net_total = max(Decimal("0.00"), (Decimal(sale.total_amount) - current_returned).quantize(Decimal("0.01")))
+    return_credit = min(raw_return_value, remaining_net_total).quantize(Decimal("0.01"))
+    sale.returned_amount = (current_returned + return_credit).quantize(Decimal("0.01"))
+    new_net_total = max(Decimal("0.00"), (Decimal(sale.total_amount) - sale.returned_amount).quantize(Decimal("0.01")))
+
+    allocated_paid = sum((Decimal(a.amount) for a in sale.allocations), Decimal("0.00")).quantize(Decimal("0.01"))
+    overpaid = max(Decimal("0.00"), (allocated_paid - new_net_total).quantize(Decimal("0.01")))
+    if overpaid > Decimal("0.00"):
+        first_payment = db.get(Payment, sale.allocations[0].payment_id)
+        refund_method = payload.refund_method or (first_payment.method if first_payment else "cash")
+
+        to_reduce = overpaid
+        for alloc in sorted(sale.allocations, key=lambda a: a.id, reverse=True):
+            if to_reduce <= Decimal("0.00"):
+                break
+            alloc_amt = Decimal(alloc.amount).quantize(Decimal("0.01"))
+            if alloc_amt <= to_reduce:
+                to_reduce -= alloc_amt
+                db.delete(alloc)
+            else:
+                alloc.amount = (alloc_amt - to_reduce).quantize(Decimal("0.01"))
+                to_reduce = Decimal("0.00")
+
+        db.add(
+            Payment(
+                business_id=business_id,
+                customer_id=sale.customer_id,
+                amount=-overpaid,
+                method=refund_method,
+                reference=bill_number,
+                notes=f"Refund for partial return on {bill_number}" + (f" ({reason})" if reason else ""),
+            )
+        )
+
+    if reason:
+        sale.notes = f"{sale.notes} | Return: {reason}" if sale.notes else f"Return: {reason}"
+
+    db.commit()
+    loaded = db.scalar(
+        select(Sale)
+        .options(selectinload(Sale.items), selectinload(Sale.allocations))
+        .where(Sale.id == sale.id)
+    )
+    return _serialize_sales(db, business_id, [loaded])[0]
+
+
+def cancel_sale(
+    db: Session, business_id: int, sale_id: int, payload: SaleCancelRequest
+) -> SaleOut:
+    sale = db.scalar(
+        select(Sale)
+        .options(selectinload(Sale.items), selectinload(Sale.allocations))
+        .where(Sale.id == sale_id, Sale.business_id == business_id)
+        .with_for_update()
+    )
+    if not sale:
+        raise HTTPException(status_code=404, detail="Bill not found")
+    if sale.status == "cancelled":
+        raise HTTPException(status_code=409, detail="Bill is already cancelled")
+
+    sku_ids = sorted({item.sku_id for item in sale.items})
+    if sku_ids:
+        db.scalars(
+            select(ProductSKU)
+            .where(ProductSKU.business_id == business_id, ProductSKU.id.in_(sku_ids))
+            .order_by(ProductSKU.id)
+            .with_for_update()
+        ).all()
+
+    bill_number = sale.bill_number or f"HT-{sale.id:05d}"
+    reason = payload.reason.strip() if payload.reason else None
+    tx_note = f"Cancelled {bill_number}" + (f" ({reason})" if reason else "")
+
+    for item in sale.items:
+        remaining_packs = max(0, int(item.quantity_packs) - int(item.returned_packs or 0))
+        if remaining_packs == 0:
+            continue
+        db.add(
+            InventoryTransaction(
+                business_id=business_id,
+                sku_id=item.sku_id,
+                transaction_type="sale_cancel_in",
+                quantity_change_packs=remaining_packs,
+                reference_type="sale_cancel",
+                reference_id=sale.id,
+                note=tx_note,
+            )
+        )
+
+    allocated_paid = sum((Decimal(a.amount) for a in sale.allocations), Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+    if allocated_paid > Decimal("0.00"):
+        first_payment_id = sale.allocations[0].payment_id
+        first_payment = db.get(Payment, first_payment_id)
+        refund_method = payload.refund_method or (first_payment.method if first_payment else "cash")
+
+        for alloc in list(sale.allocations):
+            db.delete(alloc)
+
+        db.add(
+            Payment(
+                business_id=business_id,
+                customer_id=sale.customer_id,
+                amount=-allocated_paid,
+                method=refund_method,
+                reference=bill_number,
+                notes=f"Refund for cancelled {bill_number}" + (f" ({reason})" if reason else ""),
+            )
+        )
+
+    sale.status = "cancelled"
+    if reason:
+        sale.notes = f"{sale.notes} | Cancelled: {reason}" if sale.notes else f"Cancelled: {reason}"
+
+    db.commit()
+    loaded = db.scalar(
+        select(Sale)
+        .options(selectinload(Sale.items), selectinload(Sale.allocations))
+        .where(Sale.id == sale.id)
+    )
+    return _serialize_sales(db, business_id, [loaded])[0]
+
+
+def get_daily_summary(
+    db: Session, business_id: int, report_date: date | None = None
+) -> DailySummaryOut:
+    return get_period_summary(db, business_id, period="daily", report_date=report_date)
+
+
+def get_period_summary(
+    db: Session,
+    business_id: int,
+    period: str = "daily",
+    report_date: date | None = None,
+    custom_start_date: date | None = None,
+    custom_end_date: date | None = None,
+) -> DailySummaryOut:
+    target_date = report_date or datetime.now(IST).date()
+    if period == "custom":
+        if custom_start_date is None or custom_end_date is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Both start_date and end_date are required for custom range",
+            )
+        if custom_start_date > custom_end_date:
+            raise HTTPException(
+                status_code=400,
+                detail="start_date cannot be after end_date",
+            )
+        start_date = custom_start_date
+        end_date = custom_end_date
+        target_date = custom_end_date
+    elif period == "weekly":
+        start_date = target_date - timedelta(days=target_date.weekday())
+        end_date = start_date + timedelta(days=6)
+    elif period == "monthly":
+        last_day = calendar.monthrange(target_date.year, target_date.month)[1]
+        start_date = date(target_date.year, target_date.month, 1)
+        end_date = date(target_date.year, target_date.month, last_day)
+    else:
+        period = "daily"
+        start_date = target_date
+        end_date = target_date
+
+    start_dt = datetime.combine(start_date, time.min, tzinfo=IST)
+    end_dt = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=IST)
+
+    sales = list(
+        db.scalars(
+            select(Sale)
+            .options(selectinload(Sale.items), selectinload(Sale.allocations))
+            .where(
+                Sale.business_id == business_id,
+                Sale.created_at >= start_dt,
+                Sale.created_at < end_dt,
+            )
+        ).all()
+    )
+
+    payments = list(
+        db.scalars(
+            select(Payment).where(
+                Payment.business_id == business_id,
+                Payment.created_at >= start_dt,
+                Payment.created_at < end_dt,
+            )
+        ).all()
+    )
+
+    sku_rows = db.execute(
+        select(ProductSKU, Product.name)
+        .join(Product, Product.id == ProductSKU.product_id)
+        .where(ProductSKU.business_id == business_id, ProductSKU.is_active.is_(True))
+        .order_by(Product.name, ProductSKU.pack_size_kg)
+    ).all()
+    sku_lookup = {sku.id: sku for sku, _ in sku_rows}
+    stock_map = get_sku_stock_map(db, business_id, [sku.id for sku, _ in sku_rows])
+
+    bills_count = 0
+    cancelled_count = 0
+    total_sales_amount = Decimal("0.00")
+    total_packs_sold = 0
+    total_kg_sold = Decimal("0.000")
+    new_credit_given = Decimal("0.00")
+    estimated_cost = Decimal("0.00")
+    items_missing_cost_count = 0
+
+    for sale in sales:
+        if sale.status == "cancelled":
+            cancelled_count += 1
+            continue
+        bills_count += 1
+        sale_net_total = max(
+            Decimal("0.00"),
+            (Decimal(sale.total_amount) - Decimal(sale.returned_amount or 0)).quantize(Decimal("0.01")),
+        )
+        total_sales_amount += sale_net_total
+        sale_paid = sum((Decimal(a.amount) for a in sale.allocations), Decimal("0.00")).quantize(
+            Decimal("0.01")
+        )
+        new_credit_given += max(Decimal("0.00"), sale_net_total - sale_paid)
+
+        for item in sale.items:
+            net_packs = max(0, int(item.quantity_packs) - int(item.returned_packs or 0))
+            if net_packs == 0:
+                continue
+            total_packs_sold += net_packs
+            sku = sku_lookup.get(item.sku_id) or db.get(ProductSKU, item.sku_id)
+            if sku:
+                total_kg_sold += (Decimal(net_packs) * sku.pack_size_kg).quantize(
+                    Decimal("0.001")
+                )
+                if sku.purchase_cost is not None:
+                    estimated_cost += (Decimal(net_packs) * sku.purchase_cost).quantize(
+                        Decimal("0.01")
+                    )
+                else:
+                    items_missing_cost_count += 1
+
+    method_totals: dict[str, Decimal] = {
+        "cash": Decimal("0.00"),
+        "upi": Decimal("0.00"),
+        "card": Decimal("0.00"),
+        "bank_transfer": Decimal("0.00"),
+    }
+    for payment in payments:
+        amt = Decimal(payment.amount).quantize(Decimal("0.01"))
+        if payment.method in method_totals:
+            method_totals[payment.method] += amt
+
+    total_collected = sum(method_totals.values(), Decimal("0.00")).quantize(Decimal("0.01"))
+    estimated_profit = (total_sales_amount - estimated_cost).quantize(Decimal("0.01"))
+
+    low_stock_skus = [
+        serialize_sku(sku, pname, stock_map.get(sku.id, 0))
+        for sku, pname in sku_rows
+        if stock_map.get(sku.id, 0) <= 5
+    ]
+
+    return DailySummaryOut(
+        period=period,
+        report_date=target_date,
+        start_date=start_date,
+        end_date=end_date,
+        bills_count=bills_count,
+        cancelled_count=cancelled_count,
+        total_sales_amount=total_sales_amount.quantize(Decimal("0.01")),
+        total_packs_sold=total_packs_sold,
+        total_kg_sold=total_kg_sold.quantize(Decimal("0.001")),
+        cash_collected=method_totals["cash"].quantize(Decimal("0.01")),
+        upi_collected=method_totals["upi"].quantize(Decimal("0.01")),
+        card_collected=method_totals["card"].quantize(Decimal("0.01")),
+        bank_transfer_collected=method_totals["bank_transfer"].quantize(Decimal("0.01")),
+        total_collected=total_collected,
+        new_credit_given=new_credit_given.quantize(Decimal("0.01")),
+        estimated_cost=estimated_cost.quantize(Decimal("0.01")),
+        estimated_profit=estimated_profit,
+        items_missing_cost_count=items_missing_cost_count,
+        low_stock_skus=low_stock_skus,
+    )
+
+
+def record_customer_payment(db: Session, business_id: int, payload: PaymentCreate) -> PaymentOut:
+    customer = db.scalar(
+        select(Customer).where(
+            Customer.id == payload.customer_id,
+            Customer.business_id == business_id,
+            Customer.is_active.is_(True),
+        )
+    )
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found for this business")
+
+    stmt = (
+        select(Sale)
+        .options(selectinload(Sale.allocations))
+        .where(
+            Sale.business_id == business_id,
+            Sale.customer_id == customer.id,
+            Sale.status != "cancelled",
+        )
+        .order_by(Sale.created_at.asc(), Sale.id.asc())
+        .with_for_update()
+    )
+    if payload.sale_id is not None:
+        stmt = stmt.where(Sale.id == payload.sale_id)
+
+    candidate_sales = list(db.scalars(stmt).all())
+    if payload.sale_id is not None and not candidate_sales:
+        raise HTTPException(status_code=404, detail="Bill not found for this customer")
+
+    unpaid_targets: list[tuple[Sale, Decimal]] = []
+    total_due = Decimal("0.00")
+    for sale in candidate_sales:
+        already_paid = sum((a.amount for a in sale.allocations), Decimal("0.00"))
+        net_total = max(Decimal("0.00"), Decimal(sale.total_amount) - Decimal(sale.returned_amount or 0))
+        due = (net_total - already_paid).quantize(Decimal("0.01"))
+        if due > Decimal("0.00"):
+            unpaid_targets.append((sale, due))
+            total_due += due
+
+    amount = Decimal(payload.amount).quantize(Decimal("0.01"))
+    if total_due <= Decimal("0.00"):
+        raise HTTPException(status_code=400, detail="No pending credit balance to pay")
+    if amount > total_due:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Payment ₹{amount} exceeds pending balance ₹{total_due}",
+        )
+
+    payment = Payment(
+        business_id=business_id,
+        customer_id=customer.id,
+        amount=amount,
+        method=payload.method,
+        reference=payload.reference.strip() if payload.reference else None,
+        notes=payload.notes.strip() if payload.notes else None,
+    )
+    db.add(payment)
+    db.flush()
+
+    remaining = amount
+    allocations_out: list[PaymentAllocationOut] = []
+    for sale, due in unpaid_targets:
+        if remaining <= Decimal("0.00"):
+            break
+        alloc_amount = min(remaining, due).quantize(Decimal("0.01"))
+        db.add(
+            PaymentAllocation(
+                business_id=business_id,
+                payment_id=payment.id,
+                sale_id=sale.id,
+                amount=alloc_amount,
+            )
+        )
+        allocations_out.append(
+            PaymentAllocationOut(
+                sale_id=sale.id,
+                bill_number=sale.bill_number or f"HT-{sale.id:05d}",
+                amount=alloc_amount,
+            )
+        )
+        remaining -= alloc_amount
+
+    db.commit()
+    db.refresh(payment)
+    return PaymentOut(
+        id=payment.id,
+        customer_id=payment.customer_id,
+        customer_name=customer.name,
+        amount=Decimal(payment.amount).quantize(Decimal("0.01")),
+        method=payment.method,
+        reference=payment.reference,
+        notes=payment.notes,
+        created_at=payment.created_at,
+        allocations=allocations_out,
+    )
+
+
+def list_payments(
+    db: Session, business_id: int, customer_id: int | None = None, limit: int = 100
+) -> list[PaymentOut]:
+    stmt = (
+        select(Payment)
+        .options(selectinload(Payment.allocations))
+        .where(Payment.business_id == business_id)
+        .order_by(Payment.created_at.desc(), Payment.id.desc())
+        .limit(limit)
+    )
+    if customer_id is not None:
+        stmt = stmt.where(Payment.customer_id == customer_id)
+
+    payments = list(db.scalars(stmt).all())
+    if not payments:
+        return []
+
+    customer_ids = {p.customer_id for p in payments if p.customer_id is not None}
+    customer_names = {
+        c.id: c.name
+        for c in db.scalars(select(Customer).where(Customer.id.in_(customer_ids))).all()
+    } if customer_ids else {}
+
+    sale_ids = {a.sale_id for p in payments for a in p.allocations}
+    sale_bills = {
+        s.id: s.bill_number or f"HT-{s.id:05d}"
+        for s in db.scalars(select(Sale).where(Sale.id.in_(sale_ids))).all()
+    } if sale_ids else {}
+
+    return [
+        PaymentOut(
+            id=p.id,
+            customer_id=p.customer_id,
+            customer_name=customer_names.get(p.customer_id) if p.customer_id else None,
+            amount=Decimal(p.amount).quantize(Decimal("0.01")),
+            method=p.method,
+            reference=p.reference,
+            notes=p.notes,
+            created_at=p.created_at,
+            allocations=[
+                PaymentAllocationOut(
+                    sale_id=a.sale_id,
+                    bill_number=sale_bills.get(a.sale_id, f"HT-{a.sale_id:05d}"),
+                    amount=Decimal(a.amount).quantize(Decimal("0.01")),
+                )
+                for a in p.allocations
+            ],
+        )
+        for p in payments
+    ]
+
+
+def get_customer_statement(
+    db: Session, business_id: int, customer_id: int
+) -> CustomerStatementOut:
+    customer = db.scalar(
+        select(Customer).where(
+            Customer.id == customer_id,
+            Customer.business_id == business_id,
+            Customer.is_active.is_(True),
+        )
+    )
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found for this business")
+
+    sales = list(
+        db.scalars(
+            select(Sale)
+            .options(selectinload(Sale.items))
+            .where(Sale.business_id == business_id, Sale.customer_id == customer.id)
+            .order_by(Sale.created_at.asc(), Sale.id.asc())
+        ).all()
+    )
+    payments = list(
+        db.scalars(
+            select(Payment)
+            .options(selectinload(Payment.allocations))
+            .where(Payment.business_id == business_id, Payment.customer_id == customer.id)
+            .order_by(Payment.created_at.asc(), Payment.id.asc())
+        ).all()
+    )
+
+    sale_bills = {s.id: s.bill_number or f"HT-{s.id:05d}" for s in sales}
+
+    raw_events: list[tuple[datetime, int, int, dict]] = []
+    total_billed = Decimal("0.00")
+    for sale in sales:
+        bill_no = sale.bill_number or f"HT-{sale.id:05d}"
+        net_packs = sum(max(0, int(i.quantity_packs) - int(i.returned_packs or 0)) for i in sale.items)
+        if sale.status == "cancelled":
+            raw_events.append((
+                sale.created_at, 0, sale.id,
+                {
+                    "entry_type": "cancelled_bill",
+                    "reference": bill_no,
+                    "description": f"Cancelled bill ({bill_no})",
+                    "debit": Decimal("0.00"),
+                    "credit": Decimal("0.00"),
+                },
+            ))
+        else:
+            net_total = max(
+                Decimal("0.00"),
+                (Decimal(sale.total_amount) - Decimal(sale.returned_amount or 0)).quantize(Decimal("0.01")),
+            )
+            total_billed += net_total
+            desc = f"Bill · {net_packs} packs"
+            if Decimal(sale.returned_amount or 0) > Decimal("0.00"):
+                desc += f" (after ₹{Decimal(sale.returned_amount).quantize(Decimal('0.01'))} return)"
+            raw_events.append((
+                sale.created_at, 0, sale.id,
+                {
+                    "entry_type": "bill",
+                    "reference": bill_no,
+                    "description": desc,
+                    "debit": net_total,
+                    "credit": Decimal("0.00"),
+                },
+            ))
+
+    total_paid = Decimal("0.00")
+    for p in payments:
+        amt = Decimal(p.amount).quantize(Decimal("0.01"))
+        total_paid += amt
+        method_label = p.method.replace("_", " ").upper()
+        if amt < Decimal("0.00"):
+            raw_events.append((
+                p.created_at, 1, p.id,
+                {
+                    "entry_type": "refund",
+                    "reference": p.reference or f"PAY-{p.id}",
+                    "description": p.notes or f"Refund ({method_label})",
+                    "debit": abs(amt),
+                    "credit": Decimal("0.00"),
+                },
+            ))
+        else:
+            alloc_bills = ", ".join(
+                sale_bills.get(a.sale_id, f"HT-{a.sale_id:05d}") for a in p.allocations
+            )
+            desc = f"Payment ({method_label})"
+            if alloc_bills:
+                desc += f" · {alloc_bills}"
+            elif p.notes:
+                desc += f" · {p.notes}"
+            raw_events.append((
+                p.created_at, 1, p.id,
+                {
+                    "entry_type": "payment",
+                    "reference": p.reference or f"PAY-{p.id}",
+                    "description": desc,
+                    "debit": Decimal("0.00"),
+                    "credit": amt,
+                },
+            ))
+
+    raw_events.sort(key=lambda item: (item[0], item[1], item[2]))
+    running = Decimal("0.00")
+    entries: list[CustomerStatementEntry] = []
+    for dt, _, _, data in raw_events:
+        running = (running + data["debit"] - data["credit"]).quantize(Decimal("0.01"))
+        entries.append(
+            CustomerStatementEntry(
+                entry_type=data["entry_type"],
+                date=dt,
+                reference=data["reference"],
+                description=data["description"],
+                debit=data["debit"],
+                credit=data["credit"],
+                running_balance=running,
+            )
+        )
+
+    customer_out = CustomerOut(
+        id=customer.id,
+        name=customer.name,
+        phone=customer.phone,
+        customer_type=customer.customer_type,
+        total_billed=total_billed.quantize(Decimal("0.01")),
+        total_paid=total_paid.quantize(Decimal("0.01")),
+        outstanding_balance=(total_billed - total_paid).quantize(Decimal("0.01")),
+    )
+    return CustomerStatementOut(customer=customer_out, entries=entries)
