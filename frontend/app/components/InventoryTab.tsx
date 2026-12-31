@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, Fragment, useState } from "react";
 import {
   API,
   InventoryTransaction,
@@ -8,6 +8,7 @@ import {
   StocktakeResult,
   Supplier,
   formatDateTime,
+  formatKg,
   formatMoney,
   readError,
 } from "../types";
@@ -35,6 +36,7 @@ const TX_TYPE_LABELS: Record<string, string> = {
   sale_out: "Sale",
   sale_return_in: "Sale Return",
   sale_cancel_in: "Cancel Restock",
+  bag_open: "Open Bag",
 };
 
 type Props = {
@@ -78,19 +80,46 @@ export function InventoryTab({
 
   const [stocktakeSkuId, setStocktakeSkuId] = useState("");
   const [countedPacks, setCountedPacks] = useState("");
+  const [countedLooseKg, setCountedLooseKg] = useState("");
   const [stocktakeNote, setStocktakeNote] = useState("");
   const [savingStocktake, setSavingStocktake] = useState(false);
+
+  const [openBagSkuId, setOpenBagSkuId] = useState<number | null>(null);
+  const [openBagPacks, setOpenBagPacks] = useState("1");
+  const [savingOpenBag, setSavingOpenBag] = useState(false);
 
   const ledgerPager = usePagination(transactions, LEDGER_PAGE_SIZE);
 
   const effectiveStocktakeSkuId =
     stocktakeSkuId || (skus[0] ? String(skus[0].id) : "");
   const stocktakeSku = skus.find((s) => String(s.id) === effectiveStocktakeSkuId);
-  const countedNumber = countedPacks === "" ? NaN : Number(countedPacks);
-  const stocktakeDelta =
-    stocktakeSku && Number.isFinite(countedNumber) && countedPacks !== ""
-      ? countedNumber - stocktakeSku.stock_packs
+
+  // Both count fields are optional, but at least one must be filled.
+  const packsProvided = countedPacks.trim() !== "";
+  const looseProvided = countedLooseKg.trim() !== "";
+  const countedPacksNumber = packsProvided ? Number(countedPacks) : NaN;
+  const countedLooseNumber = looseProvided ? Number(countedLooseKg) : NaN;
+  const packsValid =
+    !packsProvided ||
+    (Number.isFinite(countedPacksNumber) &&
+      countedPacksNumber >= 0 &&
+      Number.isInteger(countedPacksNumber));
+  const looseValid =
+    !looseProvided || (Number.isFinite(countedLooseNumber) && countedLooseNumber >= 0);
+  const stocktakeDeltaPacks =
+    stocktakeSku && packsProvided && packsValid
+      ? countedPacksNumber - stocktakeSku.stock_packs
       : null;
+  const stocktakeDeltaLoose =
+    stocktakeSku && looseProvided && looseValid
+      ? countedLooseNumber - Number(stocktakeSku.loose_stock_kg)
+      : null;
+  const stocktakeCanSubmit =
+    !!stocktakeSku &&
+    (packsProvided || looseProvided) &&
+    packsValid &&
+    looseValid &&
+    !savingStocktake;
 
   const effectiveSkuId = skuId || (skus[0] ? String(skus[0].id) : "");
   const selectedSku = skus.find((s) => String(s.id) === effectiveSkuId);
@@ -160,40 +189,86 @@ export function InventoryTab({
 
   async function handleStocktake(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!stocktakeSku || !Number.isFinite(countedNumber) || countedNumber < 0) return;
+    if (!stocktakeCanSubmit || !stocktakeSku) return;
     onError("");
     onNotice("");
     setSavingStocktake(true);
     try {
+      const payload: Record<string, unknown> = {
+        sku_id: Number(effectiveStocktakeSkuId),
+        note: stocktakeNote.trim() || null,
+      };
+      if (packsProvided) payload.counted_packs = Math.trunc(countedPacksNumber);
+      if (looseProvided) payload.counted_loose_kg = countedLooseNumber.toFixed(3);
+
       const response = await fetch(
         `${API}/businesses/${businessId}/inventory/stocktake`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            sku_id: Number(effectiveStocktakeSkuId),
-            counted_packs: Math.trunc(countedNumber),
-            note: stocktakeNote.trim() || null,
-          }),
+          body: JSON.stringify(payload),
         }
       );
       if (!response.ok) throw new Error(await readError(response));
       const result: StocktakeResult = await response.json();
       await onRefresh();
       setCountedPacks("");
+      setCountedLooseKg("");
       setStocktakeNote("");
-      if (result.delta_packs === 0) {
-        onNotice(`Stocktake for ${stocktakeSku.sku}: count matches system stock (${result.counted_packs} packs). No adjustment needed.`);
-      } else {
-        const sign = result.delta_packs > 0 ? "+" : "";
-        onNotice(
-          `Stocktake saved for ${stocktakeSku.sku}: system ${result.previous_packs} → counted ${result.counted_packs}, adjustment ${sign}${result.delta_packs} packs.`
+
+      const parts: string[] = [];
+      if (packsProvided && result.delta_packs !== 0) {
+        parts.push(`bags ${result.previous_packs} → ${result.counted_packs} (${result.delta_packs > 0 ? "+" : ""}${result.delta_packs})`);
+      }
+      if (looseProvided && Number(result.delta_loose_kg) !== 0) {
+        parts.push(
+          `loose kg ${formatKg(result.previous_loose_kg)} → ${formatKg(result.counted_loose_kg)} (${Number(result.delta_loose_kg) > 0 ? "+" : ""}${formatKg(result.delta_loose_kg)})`
         );
+      }
+      if (parts.length === 0) {
+        onNotice(`Stocktake for ${stocktakeSku.sku}: counts match system stock. No adjustment needed.`);
+      } else {
+        onNotice(`Stocktake saved for ${stocktakeSku.sku}: ${parts.join("; ")}.`);
       }
     } catch (err) {
       onError(err instanceof Error ? err.message : "Could not save stocktake");
     } finally {
       setSavingStocktake(false);
+    }
+  }
+
+  async function handleOpenBag(sku: SKU) {
+    const packs = Math.trunc(Number(openBagPacks) || 0);
+    if (packs < 1) {
+      onError("Enter at least 1 bag to open.");
+      return;
+    }
+    if (packs > sku.stock_packs) {
+      onError(`Only ${sku.stock_packs} sealed bags available for ${sku.sku}.`);
+      return;
+    }
+    onError("");
+    onNotice("");
+    setSavingOpenBag(true);
+    try {
+      const response = await fetch(
+        `${API}/businesses/${businessId}/skus/${sku.id}/open-bag`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ packs }),
+        }
+      );
+      if (!response.ok) throw new Error(await readError(response));
+      await response.json();
+      await onRefresh();
+      setOpenBagSkuId(null);
+      setOpenBagPacks("1");
+      onNotice(`Opened ${packs} bag(s) of ${sku.sku} into the loose-kg bin.`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Could not open bag");
+    } finally {
+      setSavingOpenBag(false);
     }
   }
 
@@ -337,9 +412,9 @@ export function InventoryTab({
         <form onSubmit={handleStocktake} style={panelStyle}>
           <h2 style={headingStyle}>Stocktake / Physical Count</h2>
           <p style={descriptionStyle}>
-            Count the bags physically on the shelf and enter the absolute number. The
-            system posts the gain or loss adjustment automatically — ideal for opening
-            stock verification and periodic counts.
+            Count sealed bags on the shelf and/or loose kg in the bin, then enter the
+            absolute totals (leave a field blank to skip it). The system posts any gain
+            or loss adjustment automatically.
           </p>
           <label style={{ display: "block", marginBottom: 12 }}>
             <span style={labelStyle}>Package SKU</span>
@@ -352,7 +427,7 @@ export function InventoryTab({
               {skus.length === 0 && <option value="">Add a SKU in Catalog first</option>}
               {skus.map((sku) => (
                 <option key={sku.id} value={sku.id}>
-                  {sku.product_name} · {sku.sku} ({sku.stock_packs} packs)
+                  {sku.product_name} · {sku.sku} ({sku.stock_packs} bags · {formatKg(sku.loose_stock_kg)} kg loose)
                 </option>
               ))}
             </select>
@@ -374,44 +449,90 @@ export function InventoryTab({
               }}
             >
               <span>
-                System stock: <strong>{stocktakeSku.stock_packs} packs</strong>
+                Sealed: <strong>{stocktakeSku.stock_packs} bags</strong>
               </span>
-              <span>{Number(stocktakeSku.stock_kg).toLocaleString("en-IN")} kg</span>
+              <span>
+                Loose bin: <strong>{formatKg(stocktakeSku.loose_stock_kg)} kg</strong>
+              </span>
+              <span>Total {formatKg(stocktakeSku.stock_kg)} kg</span>
             </div>
           )}
-          <label style={{ display: "block", marginBottom: 10 }}>
-            <span style={labelStyle}>Physical count (packs on shelf)</span>
-            <input
-              required
-              type="number"
-              min="0"
-              step="1"
-              inputMode="numeric"
-              placeholder="e.g. 42"
-              value={countedPacks}
-              onChange={(e) => setCountedPacks(e.target.value)}
-              style={inputStyle}
-            />
-          </label>
-          {stocktakeDelta !== null && stocktakeSku && (
-            <div
-              style={{
-                borderRadius: 8,
-                padding: "8px 12px",
-                fontSize: 13,
-                fontWeight: 600,
-                marginBottom: 12,
-                background:
-                  stocktakeDelta === 0 ? "#f2f4f7" : stocktakeDelta > 0 ? "#ecfdf3" : "#fef3f2",
-                color:
-                  stocktakeDelta === 0 ? "#475467" : stocktakeDelta > 0 ? "#027a48" : "#b42318",
-              }}
-            >
-              {stocktakeDelta === 0
-                ? "Matches system stock — no adjustment."
-                : `${stocktakeDelta > 0 ? "Gain +" : "Loss "}${stocktakeDelta} pack${
-                    Math.abs(stocktakeDelta) === 1 ? "" : "s"
-                  } (${(Math.abs(stocktakeDelta) * Number(stocktakeSku.pack_size_kg)).toFixed(1)} kg)`}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 10 }}>
+            <label style={{ display: "block" }}>
+              <span style={labelStyle}>Full bags counted</span>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                inputMode="numeric"
+                placeholder="Leave blank to skip"
+                value={countedPacks}
+                onChange={(e) => setCountedPacks(e.target.value)}
+                style={inputStyle}
+              />
+            </label>
+            <label style={{ display: "block" }}>
+              <span style={labelStyle}>Loose kg counted</span>
+              <input
+                type="number"
+                min="0"
+                step="0.001"
+                inputMode="decimal"
+                placeholder="Leave blank to skip"
+                value={countedLooseKg}
+                onChange={(e) => setCountedLooseKg(e.target.value)}
+                style={inputStyle}
+              />
+            </label>
+          </div>
+          {(stocktakeDeltaPacks !== null || stocktakeDeltaLoose !== null) && stocktakeSku && (
+            <div style={{ display: "grid", gap: 6, marginBottom: 12 }}>
+              {stocktakeDeltaPacks !== null && (
+                <div
+                  style={{
+                    borderRadius: 8,
+                    padding: "8px 12px",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    background:
+                      stocktakeDeltaPacks === 0 ? "#f2f4f7" : stocktakeDeltaPacks > 0 ? "#ecfdf3" : "#fef3f2",
+                    color:
+                      stocktakeDeltaPacks === 0 ? "#475467" : stocktakeDeltaPacks > 0 ? "#027a48" : "#b42318",
+                  }}
+                >
+                  {stocktakeDeltaPacks === 0
+                    ? "Bags match system — no adjustment."
+                    : `Bags: ${stocktakeDeltaPacks > 0 ? "gain +" : "loss "}${stocktakeDeltaPacks} (${formatKg(
+                        Math.abs(stocktakeDeltaPacks) * Number(stocktakeSku.pack_size_kg)
+                      )} kg)`}
+                </div>
+              )}
+              {stocktakeDeltaLoose !== null && (
+                <div
+                  style={{
+                    borderRadius: 8,
+                    padding: "8px 12px",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    background:
+                      Math.abs(stocktakeDeltaLoose) < 0.0005
+                        ? "#f2f4f7"
+                        : stocktakeDeltaLoose > 0
+                        ? "#ecfdf3"
+                        : "#fef3f2",
+                    color:
+                      Math.abs(stocktakeDeltaLoose) < 0.0005
+                        ? "#475467"
+                        : stocktakeDeltaLoose > 0
+                        ? "#027a48"
+                        : "#b42318",
+                  }}
+                >
+                  {Math.abs(stocktakeDeltaLoose) < 0.0005
+                    ? "Loose kg matches system — no adjustment."
+                    : `Loose: ${stocktakeDeltaLoose > 0 ? "gain +" : "loss "}${formatKg(stocktakeDeltaLoose)} kg`}
+                </div>
+              )}
             </div>
           )}
           <label style={{ display: "block", marginBottom: 14 }}>
@@ -425,10 +546,10 @@ export function InventoryTab({
             />
           </label>
           <button
-            disabled={savingStocktake || skus.length === 0 || stocktakeDelta === null}
+            disabled={!stocktakeCanSubmit || skus.length === 0}
             style={{
               ...buttonStyle,
-              opacity: savingStocktake || skus.length === 0 || stocktakeDelta === null ? 0.6 : 1,
+              opacity: !stocktakeCanSubmit || skus.length === 0 ? 0.6 : 1,
             }}
           >
             {savingStocktake ? "Saving count…" : "Save stocktake"}
@@ -445,7 +566,7 @@ export function InventoryTab({
               <tr>
                 <th style={thStyle}>Product / SKU</th>
                 <th style={thStyle}>Pack</th>
-                <th style={thStyle}>Stock (Packs)</th>
+                <th style={thStyle}>Stock (Bags / Loose)</th>
                 <th style={thStyle}>Total Weight</th>
                 <th style={thStyle}>Retail Price</th>
                 <th style={thStyle}>Wholesale Price</th>
@@ -457,9 +578,15 @@ export function InventoryTab({
             <tbody>
               {skus.map((sku) => {
                 const isEditing = editingSkuId === sku.id;
-                const lowStock = sku.stock_packs <= sku.reorder_level_packs;
+                const looseKg = Number(sku.loose_stock_kg || 0);
+                const totalKg = Number(sku.stock_kg);
+                const reorderKg = sku.reorder_level_packs * Number(sku.pack_size_kg);
+                const lowStock = totalKg <= reorderKg;
+                const fullyEmpty = sku.stock_packs === 0 && looseKg <= 0;
+                const bagPanelOpen = openBagSkuId === sku.id;
                 return (
-                  <tr key={sku.id}>
+                  <Fragment key={sku.id}>
+                  <tr>
                     <td style={tdStyle}>
                       <strong>{sku.product_name}</strong>
                       <div style={{ color: "#667085", fontSize: 12 }}>{sku.sku}</div>
@@ -472,14 +599,25 @@ export function InventoryTab({
                           padding: "3px 8px",
                           borderRadius: 12,
                           fontWeight: 700,
-                          background: sku.stock_packs === 0 ? "#fef3f2" : lowStock ? "#fffaeb" : "#ecfdf3",
-                          color: sku.stock_packs === 0 ? "#b42318" : lowStock ? "#b54708" : "#027a48",
+                          background: fullyEmpty ? "#fef3f2" : lowStock ? "#fffaeb" : "#ecfdf3",
+                          color: fullyEmpty ? "#b42318" : lowStock ? "#b54708" : "#027a48",
                         }}
                       >
-                        {sku.stock_packs} packs
+                        {sku.stock_packs} bags
+                      </span>
+                      <span
+                        style={{
+                          display: "block",
+                          marginTop: 4,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          color: looseKg > 0 ? "#175cd3" : "#98a2b3",
+                        }}
+                      >
+                        {formatKg(looseKg)} kg loose
                       </span>
                     </td>
-                    <td style={tdStyle}>{Number(sku.stock_kg).toLocaleString("en-IN")} kg</td>
+                    <td style={tdStyle}>{formatKg(sku.stock_kg)} kg</td>
                     <td style={tdStyle}>
                       {isEditing ? (
                         <input type="number" min="0" step="0.01" value={editRetail} onChange={(e) => setEditRetail(e.target.value)} style={{ ...inputStyle, width: 100, padding: "6px 8px" }} />
@@ -529,12 +667,92 @@ export function InventoryTab({
                           </button>
                         </div>
                       ) : (
-                        <button type="button" onClick={() => startEditPrices(sku)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
-                          Edit prices
-                        </button>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button type="button" onClick={() => startEditPrices(sku)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
+                            Edit prices
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenBagSkuId(bagPanelOpen ? null : sku.id);
+                              setOpenBagPacks("1");
+                              onError("");
+                            }}
+                            disabled={sku.stock_packs <= 0}
+                            title={sku.stock_packs <= 0 ? "No sealed bags available to open" : "Open sealed bags into the loose-kg bin"}
+                            style={{
+                              ...secondaryButtonStyle,
+                              padding: "6px 10px",
+                              fontSize: 12,
+                              opacity: sku.stock_packs <= 0 ? 0.45 : 1,
+                            }}
+                          >
+                            {bagPanelOpen ? "Close" : "Open bag"}
+                          </button>
+                        </div>
                       )}
                     </td>
                   </tr>
+                  {bagPanelOpen && !isEditing && (
+                    <tr>
+                      <td colSpan={9} style={{ ...tdStyle, background: "#f9fafb" }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 12,
+                            alignItems: "flex-end",
+                            flexWrap: "wrap",
+                            padding: "6px 4px",
+                          }}
+                        >
+                          <label style={{ display: "block" }}>
+                            <span style={labelStyle}>Bags of {formatKg(sku.pack_size_kg)} kg to open</span>
+                            <input
+                              type="number"
+                              min="1"
+                              max={sku.stock_packs}
+                              step="1"
+                              value={openBagPacks}
+                              onChange={(e) => setOpenBagPacks(e.target.value)}
+                              style={{ ...inputStyle, width: 130 }}
+                            />
+                          </label>
+                          <div style={{ fontSize: 13, color: "#475467", paddingBottom: 8 }}>
+                            {(() => {
+                              const n = Math.trunc(Number(openBagPacks) || 0);
+                              const addKg = n > 0 ? n * Number(sku.pack_size_kg) : 0;
+                              return (
+                                <>
+                                  Converts <strong>{n > 0 ? n : 0} bag{n === 1 ? "" : "s"}</strong> →{" "}
+                                  <strong style={{ color: "#175cd3" }}>+{formatKg(addKg)} kg loose</strong>.
+                                  Sealed stock becomes {Math.max(0, sku.stock_packs - (n > 0 ? n : 0))} bags;
+                                  total kg is conserved.
+                                </>
+                              );
+                            })()}
+                          </div>
+                          <div style={{ display: "flex", gap: 6, paddingBottom: 2 }}>
+                            <button
+                              type="button"
+                              disabled={savingOpenBag}
+                              onClick={() => handleOpenBag(sku)}
+                              style={{ ...buttonStyle, padding: "8px 14px", fontSize: 13, opacity: savingOpenBag ? 0.6 : 1 }}
+                            >
+                              {savingOpenBag ? "Opening…" : "Confirm open"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setOpenBagSkuId(null)}
+                              style={{ ...secondaryButtonStyle, padding: "8px 14px", fontSize: 13 }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -556,14 +774,18 @@ export function InventoryTab({
                   <th style={thStyle}>Date</th>
                   <th style={thStyle}>SKU</th>
                   <th style={thStyle}>Type</th>
-                  <th style={thStyle}>Packs</th>
-                  <th style={thStyle}>Weight</th>
+                  <th style={thStyle}>Bags Δ</th>
+                  <th style={thStyle}>Loose Kg Δ</th>
+                  <th style={thStyle}>Net Weight</th>
                   <th style={thStyle}>Supplier / Note</th>
                 </tr>
               </thead>
               <tbody>
                 {ledgerPager.pageItems.map((tx) => {
-                  const isPositive = tx.quantity_change_packs >= 0;
+                  const packDelta = tx.quantity_change_packs;
+                  const kgDelta = Number(tx.quantity_change_kg || 0);
+                  const packColor = packDelta > 0 ? "#027a48" : packDelta < 0 ? "#b42318" : "#98a2b3";
+                  const kgColor = kgDelta > 0 ? "#027a48" : kgDelta < 0 ? "#b42318" : "#98a2b3";
                   return (
                     <tr key={tx.id}>
                       <td style={{ ...tdStyle, color: "#667085" }}>{formatDateTime(tx.created_at)}</td>
@@ -572,10 +794,15 @@ export function InventoryTab({
                         <div style={{ fontSize: 12, color: "#667085" }}>{tx.product_name}</div>
                       </td>
                       <td style={tdStyle}>{TX_TYPE_LABELS[tx.transaction_type] ?? tx.transaction_type}</td>
-                      <td style={{ ...tdStyle, fontWeight: 700, color: isPositive ? "#027a48" : "#b42318" }}>
-                        {isPositive ? `+${tx.quantity_change_packs}` : tx.quantity_change_packs}
+                      <td style={{ ...tdStyle, fontWeight: 700, color: packColor, whiteSpace: "nowrap" }}>
+                        {packDelta === 0 ? "—" : packDelta > 0 ? `+${packDelta}` : packDelta}
                       </td>
-                      <td style={tdStyle}>{Number(tx.weight_change_kg)} kg</td>
+                      <td style={{ ...tdStyle, fontWeight: 700, color: kgColor, whiteSpace: "nowrap" }}>
+                        {kgDelta === 0
+                          ? "—"
+                          : `${kgDelta > 0 ? "+" : ""}${formatKg(kgDelta)}`}
+                      </td>
+                      <td style={{ ...tdStyle, whiteSpace: "nowrap" }}>{formatKg(tx.weight_change_kg)} kg</td>
                       <td style={{ ...tdStyle, color: "#475467" }}>
                         {[tx.supplier_name, tx.note].filter(Boolean).join(" · ") || "—"}
                       </td>

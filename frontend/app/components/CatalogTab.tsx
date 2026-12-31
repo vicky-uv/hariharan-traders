@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, useMemo, useState } from "react";
-import { API, Product, SKU, formatMoney, readError } from "../types";
+import { API, Product, SKU, formatKg, formatMoney, readError } from "../types";
 import {
   buttonStyle,
   descriptionStyle,
@@ -202,7 +202,8 @@ export function CatalogTab({ businessId, products, skus, loading, onRefresh, onN
                       <strong>{sku.sku}</strong> · {Number(sku.pack_size_kg)} kg
                       {sku.selling_price !== null ? ` · Retail ${formatMoney(sku.selling_price)}` : ""}
                       {sku.wholesale_price !== null ? ` · Wholesale ${formatMoney(sku.wholesale_price)}` : ""}
-                      {` · Stock: ${sku.stock_packs} packs`}
+                      {` · Stock: ${sku.stock_packs} bags`}
+                      {Number(sku.loose_stock_kg) > 0 ? ` + ${formatKg(sku.loose_stock_kg)} kg loose` : ""}
                     </span>
                   ))
                 )}

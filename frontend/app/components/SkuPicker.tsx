@@ -158,7 +158,7 @@ export function SkuPicker({ skus, selectedSkuId, customerType, onSelect }: Props
   }
 
   const displayLabel = selectedSku
-    ? `${selectedSku.product_name} · ${selectedSku.sku} (${Number(selectedSku.pack_size_kg)} kg) — Stock: ${selectedSku.stock_packs}`
+    ? `${selectedSku.product_name} · ${selectedSku.sku} (${Number(selectedSku.pack_size_kg)} kg) — ${selectedSku.stock_packs} bags · ${Number(selectedSku.loose_stock_kg || 0)} kg loose`
     : "";
 
   return (
@@ -210,7 +210,8 @@ export function SkuPicker({ skus, selectedSkuId, customerType, onSelect }: Props
                   customerType === "wholesale" && s.wholesale_price !== null
                     ? s.wholesale_price
                     : s.selling_price;
-                const isOut = s.stock_packs <= 0;
+                const looseKg = Number(s.loose_stock_kg || 0);
+                const isOut = s.stock_packs <= 0 && looseKg <= 0;
                 const isActive = highlightIndex === idx;
                 return (
                   <button
@@ -264,9 +265,11 @@ export function SkuPicker({ skus, selectedSkuId, customerType, onSelect }: Props
                           fontWeight: 700,
                           marginTop: 2,
                           color: isOut ? "#b42318" : "#027a48",
+                          whiteSpace: "nowrap",
                         }}
                       >
-                        {s.stock_packs} packs
+                        {s.stock_packs} bags
+                        {looseKg > 0 ? ` · ${looseKg.toLocaleString("en-IN", { maximumFractionDigits: 2 })} kg` : ""}
                       </div>
                     </div>
                   </button>

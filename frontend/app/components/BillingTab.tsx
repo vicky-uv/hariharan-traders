@@ -8,6 +8,7 @@ import {
   SKU,
   Sale,
   formatDateTime,
+  formatKg,
   formatMoney,
   readError,
 } from "../types";
@@ -30,10 +31,13 @@ import { UpiQr, buildUpiUri } from "./UpiQr";
 
 const BILLS_PAGE_SIZE = 25;
 
+type DraftUnit = "bags" | "kg";
+
 type DraftLine = {
   key: number;
   skuId: string;
-  quantityPacks: string;
+  unit: DraftUnit;
+  quantity: string;
   unitPrice: string;
 };
 
@@ -56,6 +60,45 @@ function defaultPriceForSku(sku: SKU | undefined, customerType: "retail" | "whol
   return sku.selling_price ?? "";
 }
 
+// Loose rice is priced per kg; the default rate is the applicable bag price
+// divided by the bag's kg size (rounded to paise), matching the backend.
+function kgPriceForSku(sku: SKU | undefined, customerType: "retail" | "wholesale" | null): string {
+  if (!sku) return "";
+  const bagPrice = defaultPriceForSku(sku, customerType);
+  if (bagPrice === "") return "";
+  const perKg = Number(bagPrice) / Number(sku.pack_size_kg);
+  return Number.isFinite(perKg) ? perKg.toFixed(2) : "";
+}
+
+function defaultPriceForLine(
+  sku: SKU | undefined,
+  customerType: "retail" | "wholesale" | null,
+  unit: DraftUnit
+): string {
+  return unit === "kg" ? kgPriceForSku(sku, customerType) : defaultPriceForSku(sku, customerType);
+}
+
+// If a SKU has no sealed bags but still has loose kg in the bin, start in kg mode.
+function defaultUnitForSku(sku: SKU | undefined): DraftUnit {
+  if (sku && sku.stock_packs <= 0 && Number(sku.loose_stock_kg) > 0) return "kg";
+  return "bags";
+}
+
+function makeDraftLine(
+  key: number,
+  sku: SKU | undefined,
+  customerType: "retail" | "wholesale" | null
+): DraftLine {
+  const unit = defaultUnitForSku(sku);
+  return {
+    key,
+    skuId: sku ? String(sku.id) : "",
+    unit,
+    quantity: "1",
+    unitPrice: defaultPriceForLine(sku, customerType, unit),
+  };
+}
+
 export function BillingTab({
   businessId,
   business,
@@ -66,20 +109,14 @@ export function BillingTab({
   onNotice,
   onError,
 }: Props) {
-  const firstAvailableSku = skus.find((s) => s.stock_packs > 0) ?? skus[0];
+  const firstAvailableSku =
+    skus.find((s) => s.stock_packs > 0 || Number(s.loose_stock_kg) > 0) ?? skus[0];
   const billsPager = usePagination(sales, BILLS_PAGE_SIZE);
 
   const [customerId, setCustomerId] = useState("");
   const [walkInName, setWalkInName] = useState("");
   const [walkInPhone, setWalkInPhone] = useState("");
-  const [lines, setLines] = useState<DraftLine[]>(() => [
-    {
-      key: 1,
-      skuId: firstAvailableSku ? String(firstAvailableSku.id) : "",
-      quantityPacks: "1",
-      unitPrice: defaultPriceForSku(firstAvailableSku, null),
-    },
-  ]);
+  const [lines, setLines] = useState<DraftLine[]>(() => [makeDraftLine(1, firstAvailableSku, null)]);
   const [nextKey, setNextKey] = useState(2);
 
   const [discountAmount, setDiscountAmount] = useState("");
@@ -113,7 +150,7 @@ export function BillingTab({
 
   const itemsSubtotal = useMemo(() => {
     return lines.reduce((sum, line) => {
-      const qty = Number(line.quantityPacks) || 0;
+      const qty = Number(line.quantity) || 0;
       const price = Number(line.unitPrice) || 0;
       return sum + qty * price;
     }, 0);
@@ -144,7 +181,7 @@ export function BillingTab({
         const sku = skus.find((s) => String(s.id) === line.skuId);
         return {
           ...line,
-          unitPrice: defaultPriceForSku(sku, nextType),
+          unitPrice: defaultPriceForLine(sku, nextType, line.unit),
         };
       })
     );
@@ -158,24 +195,32 @@ export function BillingTab({
           ? {
               ...line,
               skuId: newSkuId,
-              unitPrice: defaultPriceForSku(sku, activeCustomerType),
+              unitPrice: defaultPriceForLine(sku, activeCustomerType, line.unit),
             }
           : line
       )
     );
   }
 
+  function handleUnitChange(lineKey: number, unit: DraftUnit) {
+    setLines((prev) =>
+      prev.map((line) => {
+        if (line.key !== lineKey || line.unit === unit) return line;
+        const sku = skus.find((s) => String(s.id) === line.skuId);
+        return {
+          ...line,
+          unit,
+          quantity: "1",
+          unitPrice: defaultPriceForLine(sku, activeCustomerType, unit),
+        };
+      })
+    );
+  }
+
   function addLine() {
-    const candidate = skus.find((s) => s.stock_packs > 0) ?? skus[0];
-    setLines((prev) => [
-      ...prev,
-      {
-        key: nextKey,
-        skuId: candidate ? String(candidate.id) : "",
-        quantityPacks: "1",
-        unitPrice: defaultPriceForSku(candidate, activeCustomerType),
-      },
-    ]);
+    const candidate =
+      skus.find((s) => s.stock_packs > 0 || Number(s.loose_stock_kg) > 0) ?? skus[0];
+    setLines((prev) => [...prev, makeDraftLine(nextKey, candidate, activeCustomerType)]);
     setNextKey((k) => k + 1);
   }
 
@@ -223,11 +268,20 @@ export function BillingTab({
         walk_in_name: customerId ? null : (walkInName.trim() || null),
         walk_in_phone: customerId ? null : (walkInPhone.trim() || null),
         channel: "in_store",
-        items: lines.map((line) => ({
-          sku_id: Number(line.skuId),
-          quantity_packs: Number(line.quantityPacks),
-          unit_price: line.unitPrice === "" ? null : Number(line.unitPrice).toFixed(2),
-        })),
+        items: lines.map((line) => {
+          const unitPrice = line.unitPrice === "" ? null : Number(line.unitPrice).toFixed(2);
+          return line.unit === "kg"
+            ? {
+                sku_id: Number(line.skuId),
+                quantity_kg: Number(line.quantity),
+                unit_price: unitPrice,
+              }
+            : {
+                sku_id: Number(line.skuId),
+                quantity_packs: Number(line.quantity),
+                unit_price: unitPrice,
+              };
+        }),
         discount_amount: discountVal.toFixed(2),
         extra_charges: extraVal.toFixed(2),
         extra_charges_label: extraVal > 0 ? (extraChargesLabel.trim() || "Loading / Transport") : null,
@@ -254,14 +308,7 @@ export function BillingTab({
       setPartialPaid("");
       setPaymentReference("");
       setNotes("");
-      setLines([
-        {
-          key: nextKey,
-          skuId: firstAvailableSku ? String(firstAvailableSku.id) : "",
-          quantityPacks: "1",
-          unitPrice: defaultPriceForSku(firstAvailableSku, activeCustomerType),
-        },
-      ]);
+      setLines([makeDraftLine(nextKey, firstAvailableSku, activeCustomerType)]);
       setNextKey((k) => k + 1);
       onNotice(`Bill ${created.bill_number} created (${formatMoney(created.total_amount)}).`);
     } catch (err) {
@@ -313,15 +360,21 @@ export function BillingTab({
   async function handleReturnItems(sale: Sale) {
     onError("");
     onNotice("");
-    const itemsToReturn = sale.items
-      .map((item) => ({
-        sale_item_id: item.id,
-        quantity_packs: Number(returnQtyMap[item.id] || 0),
-      }))
-      .filter((entry) => entry.quantity_packs > 0);
+    const itemsToReturn: Array<
+      { sale_item_id: number; quantity_packs: number } | { sale_item_id: number; quantity_kg: number }
+    > = [];
+    for (const item of sale.items) {
+      const qty = Number(returnQtyMap[item.id] || 0);
+      if (!(qty > 0)) continue;
+      if (item.quantity_kg !== null) {
+        itemsToReturn.push({ sale_item_id: item.id, quantity_kg: qty });
+      } else {
+        itemsToReturn.push({ sale_item_id: item.id, quantity_packs: qty });
+      }
+    }
 
     if (itemsToReturn.length === 0) {
-      onError("Enter at least 1 bag/pack to return.");
+      onError("Enter at least 1 bag or kg to return.");
       return;
     }
 
@@ -344,7 +397,7 @@ export function BillingTab({
       setReturningBillId(null);
       setReturnQtyMap({});
       setReturnReason("");
-      onNotice(`Returned bags on ${updated.bill_number}. Stock and balance updated.`);
+      onNotice(`Return recorded on ${updated.bill_number}. Stock and balance updated.`);
     } catch (err) {
       onError(err instanceof Error ? err.message : "Could not process return");
     } finally {
@@ -359,7 +412,7 @@ export function BillingTab({
           <div>
             <h2 style={headingStyle}>Create Simple Bill (POS)</h2>
             <p style={{ ...descriptionStyle, marginBottom: 0 }}>
-              Select a retail or wholesale customer, add bags/packs, and record full, partial, or credit (udhaar) payment.
+              Select a retail or wholesale customer, add sealed bags or loose kg, and record full, partial, or credit (udhaar) payment.
             </p>
           </div>
           <button
@@ -460,9 +513,9 @@ export function BillingTab({
               <thead>
                 <tr>
                   <th style={thStyle}>Rice SKU</th>
-                  <th style={thStyle}>Packs</th>
+                  <th style={thStyle}>Quantity</th>
                   <th style={thStyle}>Weight</th>
-                  <th style={thStyle}>Unit Price (₹)</th>
+                  <th style={thStyle}>Rate (₹)</th>
                   <th style={thStyle}>Line Total</th>
                   <th style={thStyle}></th>
                 </tr>
@@ -470,10 +523,20 @@ export function BillingTab({
               <tbody>
                 {lines.map((line) => {
                   const sku = skus.find((s) => String(s.id) === line.skuId);
-                  const qty = Number(line.quantityPacks) || 0;
+                  const qty = Number(line.quantity) || 0;
                   const price = Number(line.unitPrice) || 0;
-                  const lineKg = sku ? (qty * Number(sku.pack_size_kg)).toFixed(1) : "0";
-                  const outOfStock = sku ? qty > sku.stock_packs : false;
+                  const isKg = line.unit === "kg";
+                  const lineKg = sku
+                    ? isKg
+                      ? qty
+                      : qty * Number(sku.pack_size_kg)
+                    : 0;
+                  const looseAvailable = sku ? Number(sku.loose_stock_kg) : 0;
+                  const outOfStock = sku
+                    ? isKg
+                      ? qty > looseAvailable
+                      : qty > sku.stock_packs
+                    : false;
                   return (
                     <tr key={line.key}>
                       <td style={{ ...tdStyle, minWidth: 300 }}>
@@ -485,27 +548,64 @@ export function BillingTab({
                         />
                         {outOfStock && (
                           <span style={{ fontSize: 12, color: "#b42318", display: "block", marginTop: 4 }}>
-                            Only {sku?.stock_packs} packs in stock
+                            {isKg
+                              ? `Only ${Number(sku?.loose_stock_kg ?? 0).toLocaleString("en-IN", { maximumFractionDigits: 3 })} kg loose in stock`
+                              : `Only ${sku?.stock_packs} bags in stock`}
+                          </span>
+                        )}
+                        {!outOfStock && isKg && sku && (
+                          <span style={{ fontSize: 11.5, color: "#667085", display: "block", marginTop: 4 }}>
+                            {Number(sku.loose_stock_kg).toLocaleString("en-IN", { maximumFractionDigits: 3 })} kg loose available
                           </span>
                         )}
                       </td>
-                      <td style={{ ...tdStyle, width: 100 }}>
+                      <td style={{ ...tdStyle, minWidth: 128 }}>
+                        <div
+                          style={{
+                            display: "inline-flex",
+                            border: "1px solid #d0d5dd",
+                            borderRadius: 7,
+                            overflow: "hidden",
+                            marginBottom: 6,
+                          }}
+                        >
+                          {(["bags", "kg"] as const).map((u) => (
+                            <button
+                              key={u}
+                              type="button"
+                              onClick={() => handleUnitChange(line.key, u)}
+                              style={{
+                                border: "none",
+                                padding: "3px 12px",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                                background: line.unit === u ? "#175cd3" : "#ffffff",
+                                color: line.unit === u ? "#ffffff" : "#475467",
+                              }}
+                            >
+                              {u === "bags" ? "Bags" : "Kg"}
+                            </button>
+                          ))}
+                        </div>
                         <input
                           required
                           type="number"
-                          min="1"
-                          step="1"
-                          value={line.quantityPacks}
+                          min={isKg ? "0.001" : "1"}
+                          step={isKg ? "0.001" : "1"}
+                          value={line.quantity}
                           onChange={(e) =>
                             setLines((prev) =>
-                              prev.map((l) => (l.key === line.key ? { ...l, quantityPacks: e.target.value } : l))
+                              prev.map((l) => (l.key === line.key ? { ...l, quantity: e.target.value } : l))
                             )
                           }
                           style={inputStyle}
                         />
                       </td>
-                      <td style={{ ...tdStyle, whiteSpace: "nowrap" }}>{lineKg} kg</td>
-                      <td style={{ ...tdStyle, width: 130 }}>
+                      <td style={{ ...tdStyle, whiteSpace: "nowrap" }}>
+                        {lineKg.toLocaleString("en-IN", { maximumFractionDigits: 3 })} kg
+                      </td>
+                      <td style={{ ...tdStyle, width: 140 }}>
                         <input
                           required
                           type="number"
@@ -520,6 +620,9 @@ export function BillingTab({
                           }
                           style={inputStyle}
                         />
+                        <span style={{ fontSize: 11, color: "#667085" }}>
+                          per {isKg ? "kg" : "bag"}
+                        </span>
                       </td>
                       <td style={{ ...tdStyle, fontWeight: 700, whiteSpace: "nowrap" }}>
                         {formatMoney(qty * price)}
@@ -746,31 +849,50 @@ export function BillingTab({
             <thead>
               <tr>
                 <th style={thStyle}>Item</th>
-                <th style={thStyle}>Packs</th>
+                <th style={thStyle}>Quantity</th>
                 <th style={thStyle}>Weight</th>
                 <th style={thStyle}>Rate</th>
                 <th style={thStyle}>Amount</th>
               </tr>
             </thead>
             <tbody>
-              {activeBill.items.map((item) => (
+              {activeBill.items.map((item) => {
+                const isKgLine = item.quantity_kg !== null;
+                return (
                 <tr key={item.id}>
                   <td style={tdStyle}>
                     <strong>{item.product_name}</strong> ({item.sku})
                   </td>
                   <td style={tdStyle}>
-                    {item.quantity_packs}
-                    {item.returned_packs > 0 ? (
-                      <span style={{ fontSize: 12, color: "#b42318", display: "block" }}>
-                        -{item.returned_packs} returned ({item.net_packs} net)
-                      </span>
-                    ) : null}
+                    {isKgLine ? (
+                      <>
+                        {formatKg(item.quantity_kg)} kg loose
+                        {Number(item.returned_kg) > 0 ? (
+                          <span style={{ fontSize: 12, color: "#b42318", display: "block" }}>
+                            -{formatKg(item.returned_kg)} kg returned ({formatKg(item.net_kg)} kg net)
+                          </span>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        {item.quantity_packs} bag{item.quantity_packs === 1 ? "" : "s"}
+                        {item.returned_packs > 0 ? (
+                          <span style={{ fontSize: 12, color: "#b42318", display: "block" }}>
+                            -{item.returned_packs} returned ({item.net_packs} net)
+                          </span>
+                        ) : null}
+                      </>
+                    )}
                   </td>
-                  <td style={tdStyle}>{Number(item.total_kg)} kg</td>
-                  <td style={tdStyle}>{formatMoney(item.unit_price)}</td>
+                  <td style={tdStyle}>{formatKg(item.total_kg)} kg</td>
+                  <td style={tdStyle}>
+                    {formatMoney(item.unit_price)}
+                    <span style={{ fontSize: 11, color: "#667085" }}>/{isKgLine ? "kg" : "bag"}</span>
+                  </td>
                   <td style={{ ...tdStyle, fontWeight: 600 }}>{formatMoney(item.line_total)}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
 
@@ -819,7 +941,7 @@ export function BillingTab({
               )}
               {Number(activeBill.returned_amount) > 0 && (
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4, color: "#b42318" }}>
-                  <span>Returned Bags</span>
+                  <span>Returns / Refund</span>
                   <span>-{formatMoney(activeBill.returned_amount)}</span>
                 </div>
               )}
@@ -893,12 +1015,31 @@ export function BillingTab({
                       ) : null}
                     </td>
                     <td style={tdStyle}>
-                      {sale.items.reduce((acc, i) => acc + i.net_packs, 0)} packs
-                      {sale.items.some((i) => i.returned_packs > 0) && (
-                        <span style={{ display: "block", fontSize: 11, color: "#b42318" }}>
-                          ({sale.items.reduce((acc, i) => acc + i.returned_packs, 0)} returned)
-                        </span>
-                      )}
+                      {(() => {
+                        const netBags = sale.items
+                          .filter((i) => i.quantity_kg === null)
+                          .reduce((acc, i) => acc + i.net_packs, 0);
+                        const netLooseKg = sale.items
+                          .filter((i) => i.quantity_kg !== null)
+                          .reduce((acc, i) => acc + Number(i.net_kg ?? 0), 0);
+                        const returnedBags = sale.items.reduce((acc, i) => acc + i.returned_packs, 0);
+                        const returnedKg = sale.items.reduce((acc, i) => acc + Number(i.returned_kg || 0), 0);
+                        return (
+                          <>
+                            {netBags > 0 && <span>{netBags} bags</span>}
+                            {netBags > 0 && netLooseKg > 0 && <span> · </span>}
+                            {netLooseKg > 0 && <span>{formatKg(netLooseKg)} kg loose</span>}
+                            {netBags === 0 && netLooseKg === 0 && <span>0</span>}
+                            {(returnedBags > 0 || returnedKg > 0) && (
+                              <span style={{ display: "block", fontSize: 11, color: "#b42318" }}>
+                                ({returnedBags > 0 ? `${returnedBags} bags` : ""}
+                                {returnedBags > 0 && returnedKg > 0 ? ", " : ""}
+                                {returnedKg > 0 ? `${formatKg(returnedKg)} kg` : ""} returned)
+                              </span>
+                            )}
+                          </>
+                        );
+                      })()}
                     </td>
                     <td style={{ ...tdStyle, fontWeight: 600 }}>
                       {formatMoney(sale.status === "cancelled" ? sale.total_amount : sale.net_total)}
@@ -951,7 +1092,10 @@ export function BillingTab({
                         <button type="button" onClick={() => setActiveBill(sale)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
                           View / Print
                         </button>
-                        {sale.status !== "cancelled" && sale.items.some((i) => i.net_packs > 0) && (
+                        {sale.status !== "cancelled" &&
+                          sale.items.some(
+                            (i) => i.net_packs > 0 || (i.net_kg !== null && Number(i.net_kg) > 0)
+                          ) && (
                           <button
                             type="button"
                             onClick={() => startPartialReturn(sale)}
@@ -981,25 +1125,34 @@ export function BillingTab({
                           </p>
                           <div style={{ display: "grid", gap: 6, marginBottom: 8 }}>
                             {sale.items
-                              .filter((item) => item.net_packs > 0)
-                              .map((item) => (
-                                <div key={item.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12 }}>
-                                  <span>
-                                    <strong>{item.sku}</strong> (max {item.net_packs})
-                                  </span>
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    max={item.net_packs}
-                                    step="1"
-                                    value={returnQtyMap[item.id] ?? "0"}
-                                    onChange={(e) =>
-                                      setReturnQtyMap((prev) => ({ ...prev, [item.id]: e.target.value }))
-                                    }
-                                    style={{ ...inputStyle, width: 65, padding: "4px 6px", fontSize: 12 }}
-                                  />
-                                </div>
-                              ))}
+                              .filter(
+                                (item) =>
+                                  item.net_packs > 0 ||
+                                  (item.net_kg !== null && Number(item.net_kg) > 0)
+                              )
+                              .map((item) => {
+                                const isKgLine = item.quantity_kg !== null;
+                                const maxQty = isKgLine ? Number(item.net_kg ?? 0) : item.net_packs;
+                                return (
+                                  <div key={item.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12 }}>
+                                    <span>
+                                      <strong>{item.sku}</strong> (max {formatKg(maxQty)}{" "}
+                                      {isKgLine ? "kg" : "bags"})
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      max={maxQty}
+                                      step={isKgLine ? "0.001" : "1"}
+                                      value={returnQtyMap[item.id] ?? "0"}
+                                      onChange={(e) =>
+                                        setReturnQtyMap((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                      }
+                                      style={{ ...inputStyle, width: 80, padding: "4px 6px", fontSize: 12 }}
+                                    />
+                                  </div>
+                                );
+                              })}
                           </div>
                           <input
                             placeholder="Reason (optional)"

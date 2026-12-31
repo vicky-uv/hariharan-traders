@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { API, DailySummary, formatMoney, readError } from "../types";
+import { API, DailySummary, formatKg, formatMoney, readError } from "../types";
 import {
   buttonStyle,
   descriptionStyle,
@@ -143,7 +143,7 @@ export function DailySummaryTab({ businessId, refreshSignal, onError }: Props) {
               <SummaryCard
                 label="Confirmed Sales"
                 value={formatMoney(summary.total_sales_amount)}
-                sub={`${summary.bills_count} bills · ${summary.total_packs_sold} packs (${Number(summary.total_kg_sold).toLocaleString("en-IN")} kg)${summary.cancelled_count > 0 ? ` · ${summary.cancelled_count} cancelled` : ""}`}
+                sub={`${summary.bills_count} bills · ${summary.total_packs_sold} bags · ${Number(summary.total_kg_sold).toLocaleString("en-IN", { maximumFractionDigits: 2 })} kg sold${summary.cancelled_count > 0 ? ` · ${summary.cancelled_count} cancelled` : ""}`}
               />
               <SummaryCard
                 label="Total Collected (Net)"
@@ -182,10 +182,10 @@ export function DailySummaryTab({ businessId, refreshSignal, onError }: Props) {
 
       {!loading && summary && (
         <section style={panelStyle}>
-          <h2 style={headingStyle}>Low Stock Reorder Alert (5 packs or fewer)</h2>
-          <p style={descriptionStyle}>SKUs running low in godown that may need restocking from the mill.</p>
+          <h2 style={headingStyle}>Low Stock Reorder Alert</h2>
+          <p style={descriptionStyle}>SKUs at or below their reorder level (sealed bags plus loose kg) that may need restocking from the mill.</p>
           {summary.low_stock_skus.length === 0 ? (
-            <p style={{ color: "#027a48", fontSize: 13, fontWeight: 600 }}>All active SKUs have more than 5 packs in stock.</p>
+            <p style={{ color: "#027a48", fontSize: 13, fontWeight: 600 }}>All active SKUs are above their reorder level.</p>
           ) : (
             <div style={{ overflowX: "auto" }}>
               <table style={tableStyle}>
@@ -194,8 +194,8 @@ export function DailySummaryTab({ businessId, refreshSignal, onError }: Props) {
                     <th style={thStyle}>Product</th>
                     <th style={thStyle}>SKU</th>
                     <th style={thStyle}>Pack Size</th>
-                    <th style={thStyle}>Remaining Stock</th>
-                    <th style={thStyle}>Remaining Weight</th>
+                    <th style={thStyle}>Bags / Loose</th>
+                    <th style={thStyle}>Total Weight</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -204,10 +204,10 @@ export function DailySummaryTab({ businessId, refreshSignal, onError }: Props) {
                       <td style={tdStyle}><strong>{sku.product_name}</strong></td>
                       <td style={tdStyle}>{sku.sku}</td>
                       <td style={tdStyle}>{Number(sku.pack_size_kg)} kg</td>
-                      <td style={{ ...tdStyle, fontWeight: 700, color: sku.stock_packs === 0 ? "#b42318" : "#b54708" }}>
-                        {sku.stock_packs} packs
+                      <td style={{ ...tdStyle, fontWeight: 700, color: sku.stock_kg === "0.000" || Number(sku.stock_kg) <= 0 ? "#b42318" : "#b54708", whiteSpace: "nowrap" }}>
+                        {sku.stock_packs} bags · {formatKg(sku.loose_stock_kg)} kg loose
                       </td>
-                      <td style={tdStyle}>{Number(sku.stock_kg).toLocaleString("en-IN")} kg</td>
+                      <td style={tdStyle}>{formatKg(sku.stock_kg)} kg</td>
                     </tr>
                   ))}
                 </tbody>

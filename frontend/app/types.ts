@@ -29,6 +29,7 @@ export type SKU = {
   purchase_cost: string | null;
   stock_packs: number;
   stock_kg: string;
+  loose_stock_kg: string;
   reorder_level_packs: number;
   is_active: boolean;
 };
@@ -61,6 +62,7 @@ export type InventoryTransaction = {
   supplier_name: string | null;
   transaction_type: string;
   quantity_change_packs: number;
+  quantity_change_kg: string;
   weight_change_kg: string;
   unit_cost: string | null;
   reference_type: string | null;
@@ -78,6 +80,9 @@ export type SaleItem = {
   quantity_packs: number;
   returned_packs: number;
   net_packs: number;
+  quantity_kg: string | null;
+  returned_kg: string;
+  net_kg: string | null;
   total_kg: string;
   unit_price: string;
   line_total: string;
@@ -162,7 +167,11 @@ export type StocktakeResult = {
   previous_packs: number;
   counted_packs: number;
   delta_packs: number;
+  previous_loose_kg: string;
+  counted_loose_kg: string;
+  delta_loose_kg: string;
   transaction: InventoryTransaction | null;
+  kg_transaction: InventoryTransaction | null;
 };
 
 export type CustomerStatement = {
@@ -187,6 +196,13 @@ export function formatMoney(value: string | number | null | undefined): string {
   const num = Number(value);
   if (Number.isNaN(num)) return String(value);
   return `₹${num.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function formatKg(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "0";
+  const num = Number(value);
+  if (Number.isNaN(num)) return String(value);
+  return num.toLocaleString("en-IN", { maximumFractionDigits: 3 });
 }
 
 export function formatDateTime(iso: string): string {

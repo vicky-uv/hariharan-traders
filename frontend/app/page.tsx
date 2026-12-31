@@ -169,7 +169,7 @@ export default function Home() {
 
       <section className="no-print" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 14, marginTop: 22 }}>
         <Stat label="Rice Varieties / SKUs" value={loading ? "—" : `${products.length} / ${skus.length}`} />
-        <Stat label="Stock On Hand" value={loading ? "—" : `${totalStockPacks} packs (${totalStockKg.toLocaleString("en-IN")} kg)`} />
+        <Stat label="Stock On Hand" value={loading ? "—" : `${totalStockPacks} bags (${totalStockKg.toLocaleString("en-IN", { maximumFractionDigits: 1 })} kg incl. loose)`} />
         <div style={{ background: "white", border: "1px solid #e4e7ec", borderRadius: 10, padding: 16 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 8 }}>
             <p style={{ color: "#667085", fontSize: 13, margin: 0 }}>Sales</p>
