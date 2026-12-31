@@ -15,19 +15,22 @@ A multi-business-ready starter for a rice trading operations system.
 - Billing API with stock deduction, partial returns, cancellation/refunds,
   FIFO payment allocation, customer statements and daily/period summaries
 - PostgreSQL Docker setup
-- Initial SQL schema reference
+- Versioned Alembic migrations (baseline matches the current models)
+- SQL schema/invariant notes in `backend/sql/`
 - Next.js dashboard with billing, inventory, credit, summary and catalog tabs
 - Pytest suite for the money, stock and payment-allocation paths
 
 ## Important implementation notes
 1. This is a development scaffold, not a production-ready accounting or inventory system.
-2. Authentication, role-based authorization, payment allocation, purchase workflows, audit logging,
-   idempotent website-order ingestion, and tested stock reservation are next implementation steps.
+2. Authentication/authorization, supplier purchase bills/payables, audit logging, opening
+   customer balances, and idempotent website-order ingestion are the main remaining gaps.
+   (Payment allocation, stock reservation/locking and the core billing flows are implemented
+   and covered by tests.)
 3. Website integration is deliberately not hardcoded. Inspect the existing website/admin system first.
 4. All stock quantities are represented as integer sellable packs per SKU; pack size in kg is stored
    on the SKU. The inventory ledger records signed pack quantities. Total kg is derived from pack size.
-5. Do not use this system for live transactions until authentication, validation, concurrency controls,
-   backups and tests have been implemented and reviewed.
+5. Core money/stock paths have tests, but do not run live transactions until authentication,
+   backups and the remaining production-hardening items are in place.
 
 ## Run locally
 1. Install Docker Desktop.
@@ -61,10 +64,59 @@ The test database (`hariharan_test`) is isolated from the development database.
 `backend/conftest.py` rewrites `DATABASE_URL` to that database and refuses to run
 if the resolved database is not the dedicated test database.
 
-## First setup / database schema
+## Database migrations (Alembic)
 
-On startup the API runs `Base.metadata.create_all` for local convenience and
-applies additive dev-only `ALTER` statements for older databases. Versioned
-Alembic migrations are the intended path for schema changes and production
-upgrades — see the "Database migrations" section below. **Do not rely on
-`create_all` for upgrades of a database that already contains data.**
+The schema is versioned with [Alembic](https://alembic.sqlalchemy.org/).
+Migrations live in `backend/alembic/versions/`; the baseline migration creates
+the full current schema (tables, indexes, unique/check constraints and
+column defaults).
+
+The **api container runs `alembic upgrade head` automatically** before starting
+uvicorn, so `docker compose up --build` migrates the local database.
+
+Run migration commands inside the api container (or a local Python environment
+with `DATABASE_URL` set):
+
+```bash
+# Apply all pending migrations
+alembic upgrade head
+
+# Show the current revision and check for model/database drift
+alembic current
+alembic check
+
+# After changing app/models.py, generate a new migration
+alembic revision --autogenerate -m "describe the schema change"
+
+# Roll back the last migration
+alembic downgrade -1
+```
+
+### Existing pre-migration databases
+
+A database created before Alembic was introduced already has the baseline
+schema, so stamp it once instead of running the baseline `CREATE TABLE`:
+
+```bash
+alembic stamp head
+```
+
+If that legacy schema drifted from the models (for example indexes or database
+defaults added later by hand), `alembic check` lists the differences; reconcile
+them manually or generate a corrective migration. The development database in
+this repository was stamped at the baseline and its four missing `ix_*` indexes
+were added with `CREATE INDEX IF NOT EXISTS`.
+
+`Base.metadata.create_all` still runs on API startup as a convenience for
+**brand-new local databases**, but it never alters an existing schema — use
+Alembic to upgrade databases that already contain data.
+
+### Testing against the migrated schema
+
+To run the suite against a database built entirely by migrations (instead of
+the default model-created schema):
+
+```powershell
+docker compose exec -T db psql -U hariharan -d postgres -c "DROP DATABASE IF EXISTS hariharan_test WITH (FORCE);" -c "CREATE DATABASE hariharan_test;"
+docker compose run --rm api sh -c 'export DATABASE_URL=${DATABASE_URL%/*}/hariharan_test && alembic upgrade head && TEST_USE_ALEMBIC=1 pytest'
+```

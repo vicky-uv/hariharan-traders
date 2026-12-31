@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from sqlalchemy import (
     BigInteger, Boolean, DateTime, ForeignKey, Numeric, String, Text,
-    CheckConstraint, UniqueConstraint, func
+    CheckConstraint, UniqueConstraint, func, text
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
@@ -68,12 +68,12 @@ class Sale(Base):
     channel: Mapped[str] = mapped_column(String(20), default="in_store")  # in_store / website
     status: Mapped[str] = mapped_column(String(20), default="confirmed")
     external_order_id: Mapped[str | None] = mapped_column(String(100), index=True)
-    subtotal_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
-    discount_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
-    extra_charges: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
+    subtotal_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), server_default=text("0"), nullable=False)
+    discount_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), server_default=text("0"), nullable=False)
+    extra_charges: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), server_default=text("0"), nullable=False)
     extra_charges_label: Mapped[str | None] = mapped_column(String(100))
     total_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
-    returned_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
+    returned_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), server_default=text("0"), nullable=False)
     notes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     items: Mapped[list["SaleItem"]] = relationship(back_populates="sale", cascade="all, delete-orphan")
@@ -85,7 +85,7 @@ class SaleItem(Base):
     sale_id: Mapped[int] = mapped_column(ForeignKey("sales.id"), nullable=False, index=True)
     sku_id: Mapped[int] = mapped_column(ForeignKey("product_skus.id"), nullable=False)
     quantity_packs: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    returned_packs: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    returned_packs: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"), nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     line_total: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     sale: Mapped[Sale] = relationship(back_populates="items")

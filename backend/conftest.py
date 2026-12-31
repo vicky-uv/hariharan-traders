@@ -38,12 +38,23 @@ from app.models import (  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _create_test_schema():
-    """Create the full schema once in the test database."""
+def _prepare_test_schema():
+    """Prepare the test schema.
+
+    By default the schema is (re)created directly from the models. When
+    ``TEST_USE_ALEMBIC=1`` is set, the schema is expected to have been created
+    by ``alembic upgrade head`` already, so the suite runs against the exact
+    migration-built schema and does not drop/recreate it.
+    """
     assert engine.url.database == "hariharan_test", (
         "Refusing to run tests against a non-test database: "
         f"{engine.url.database!r}. Set DATABASE_URL to a .../hariharan_test database."
     )
+    if os.environ.get("TEST_USE_ALEMBIC") == "1":
+        yield
+        engine.dispose()
+        return
+
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     yield

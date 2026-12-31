@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from .database import Base, engine, ensure_dev_schema_updates, get_db
+from .database import Base, engine, get_db
 from .models import Business, Product, ProductSKU, Customer, Supplier
 from .schemas import (
     ProductCreate, ProductOut, SKUCreate, SKUPriceUpdate, SKUOut,
@@ -44,11 +44,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Local-development convenience only. Replace with Alembic migrations before deployment.
+# Fresh-database convenience for local development only. This never alters an
+# existing schema; upgrades for databases with data are managed by Alembic
+# (the API container runs `alembic upgrade head` before starting uvicorn).
 @app.on_event("startup")
 def create_tables():
     Base.metadata.create_all(bind=engine)
-    ensure_dev_schema_updates()
 
 @app.get("/health")
 def health():
