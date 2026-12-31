@@ -12,10 +12,12 @@ A multi-business-ready starter for a rice trading operations system.
 - FastAPI health endpoint
 - Product and SKU/package models
 - Customer, supplier, sales, sale-item, payment and inventory-ledger models
-- Basic product and customer API endpoints
+- Billing API with stock deduction, partial returns, cancellation/refunds,
+  FIFO payment allocation, customer statements and daily/period summaries
 - PostgreSQL Docker setup
 - Initial SQL schema reference
-- Minimal Next.js dashboard shell
+- Next.js dashboard with billing, inventory, credit, summary and catalog tabs
+- Pytest suite for the money, stock and payment-allocation paths
 
 ## Important implementation notes
 1. This is a development scaffold, not a production-ready accounting or inventory system.
@@ -34,6 +36,35 @@ A multi-business-ready starter for a rice trading operations system.
 4. API: http://localhost:8000/docs
 5. Frontend: http://localhost:3000
 
-## First setup
-The backend creates tables on startup for local development. Use Alembic migrations before
-deploying to any shared or production environment.
+## Testing
+
+The backend has a pytest suite covering billing totals, signed-ledger stock
+deduction, oversell rejection, duplicate-line aggregation, partial returns and
+refunds, cancellation restocking, FIFO payment allocation, customer
+statements and daily summaries. Tests run against a **real Postgres** instance
+because `SELECT ... FOR UPDATE` row locks are part of the behaviour under test.
+
+```powershell
+# From the repo root (starts the db container if needed and creates hariharan_test):
+./run-backend-tests.ps1
+```
+
+Or manually:
+
+```bash
+docker compose up -d db
+docker compose run --rm api sh -c \
+  'export DATABASE_URL=${DATABASE_URL%/*}/hariharan_test && pip install -q -r requirements-dev.txt && pytest'
+```
+
+The test database (`hariharan_test`) is isolated from the development database.
+`backend/conftest.py` rewrites `DATABASE_URL` to that database and refuses to run
+if the resolved database is not the dedicated test database.
+
+## First setup / database schema
+
+On startup the API runs `Base.metadata.create_all` for local convenience and
+applies additive dev-only `ALTER` statements for older databases. Versioned
+Alembic migrations are the intended path for schema changes and production
+upgrades — see the "Database migrations" section below. **Do not rely on
+`create_all` for upgrades of a database that already contains data.**
