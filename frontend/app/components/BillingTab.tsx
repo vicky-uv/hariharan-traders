@@ -24,6 +24,9 @@ import {
 } from "../styles";
 import { CustomerPicker } from "./CustomerPicker";
 import { SkuPicker } from "./SkuPicker";
+import { Pagination, usePagination } from "./Pagination";
+
+const BILLS_PAGE_SIZE = 25;
 
 type DraftLine = {
   key: number;
@@ -60,6 +63,7 @@ export function BillingTab({
   onError,
 }: Props) {
   const firstAvailableSku = skus.find((s) => s.stock_packs > 0) ?? skus[0];
+  const billsPager = usePagination(sales, BILLS_PAGE_SIZE);
 
   const [customerId, setCustomerId] = useState("");
   const [walkInName, setWalkInName] = useState("");
@@ -554,7 +558,7 @@ export function BillingTab({
                         ...secondaryButtonStyle,
                         background: active ? "#175cd3" : "white",
                         color: active ? "white" : "#344054",
-                        borderColor: active ? "#175cd3" : "#d0d5dd",
+                        border: active ? "1px solid #175cd3" : "1px solid #d0d5dd",
                         opacity: disabled ? 0.45 : 1,
                       }}
                     >
@@ -802,6 +806,7 @@ export function BillingTab({
         {sales.length === 0 ? (
           <p style={{ color: "#667085", fontSize: 13 }}>No bills created yet.</p>
         ) : (
+          <>
           <div style={{ overflowX: "auto" }}>
             <table style={tableStyle}>
               <thead>
@@ -818,7 +823,7 @@ export function BillingTab({
                 </tr>
               </thead>
               <tbody>
-                {sales.map((sale) => (
+                {billsPager.pageItems.map((sale) => (
                   <tr key={sale.id}>
                     <td style={tdStyle}><strong>{sale.bill_number}</strong></td>
                     <td style={{ ...tdStyle, color: "#667085" }}>{formatDateTime(sale.created_at)}</td>
@@ -909,7 +914,7 @@ export function BillingTab({
                               setCancellingBillId(sale.id);
                               setCancelReason("");
                             }}
-                            style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12, color: "#b42318", borderColor: "#fecdca" }}
+                            style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12, color: "#b42318", border: "1px solid #fecdca" }}
                           >
                             Cancel
                           </button>
@@ -1003,6 +1008,15 @@ export function BillingTab({
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={billsPager.page}
+            pageCount={billsPager.pageCount}
+            total={billsPager.total}
+            start={billsPager.start}
+            end={billsPager.end}
+            onPageChange={billsPager.setPage}
+          />
+          </>
         )}
       </section>
     </div>

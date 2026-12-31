@@ -12,6 +12,7 @@ import {
   readError,
 } from "../types";
 import { CustomerPicker } from "./CustomerPicker";
+import { Pagination, usePagination } from "./Pagination";
 import {
   buttonStyle,
   descriptionStyle,
@@ -24,6 +25,9 @@ import {
   tdStyle,
   thStyle,
 } from "../styles";
+
+const CUSTOMERS_PAGE_SIZE = 25;
+const PAYMENTS_PAGE_SIZE = 25;
 
 type Props = {
   businessId: number;
@@ -75,6 +79,9 @@ export function CustomersCreditTab({
         (c.phone ?? "").toLowerCase().includes(q)
     );
   }, [customers, customerSearch]);
+
+  const customersPager = usePagination(filteredCustomers, CUSTOMERS_PAGE_SIZE);
+  const paymentsPager = usePagination(payments, PAYMENTS_PAGE_SIZE);
 
   function buildWhatsAppReminderUrl(customer: Customer): string {
     const digits = (customer.phone ?? "").replace(/\D/g, "");
@@ -303,7 +310,7 @@ export function CustomersCreditTab({
                         ...secondaryButtonStyle,
                         textDecoration: "none",
                         background: "#ecfdf3",
-                        borderColor: "#a6f4c5",
+                        border: "1px solid #a6f4c5",
                         color: "#027a48",
                       }}
                     >
@@ -369,7 +376,10 @@ export function CustomersCreditTab({
           <input
             type="text"
             value={customerSearch}
-            onChange={(e) => setCustomerSearch(e.target.value)}
+            onChange={(e) => {
+              setCustomerSearch(e.target.value);
+              customersPager.setPage(1);
+            }}
             placeholder="Search name or phone…"
             style={{ ...inputStyle, maxWidth: 260 }}
             aria-label="Search customers"
@@ -380,6 +390,7 @@ export function CustomersCreditTab({
             {customers.length === 0 ? "No customers added yet." : "No customers match your search."}
           </p>
         ) : (
+          <>
           <div style={{ overflowX: "auto" }}>
             <table style={tableStyle}>
               <thead>
@@ -394,7 +405,7 @@ export function CustomersCreditTab({
                 </tr>
               </thead>
               <tbody>
-                {filteredCustomers.map((c) => {
+                {customersPager.pageItems.map((c) => {
                   const hasDue = Number(c.outstanding_balance) > 0;
                   return (
                     <tr key={c.id}>
@@ -439,7 +450,7 @@ export function CustomersCreditTab({
                                   fontSize: 12,
                                   textDecoration: "none",
                                   background: "#ecfdf3",
-                                  borderColor: "#a6f4c5",
+                                  border: "1px solid #a6f4c5",
                                   color: "#027a48",
                                 }}
                               >
@@ -455,6 +466,15 @@ export function CustomersCreditTab({
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={customersPager.page}
+            pageCount={customersPager.pageCount}
+            total={customersPager.total}
+            start={customersPager.start}
+            end={customersPager.end}
+            onPageChange={customersPager.setPage}
+          />
+          </>
         )}
       </section>
 
@@ -464,6 +484,7 @@ export function CustomersCreditTab({
         {payments.length === 0 ? (
           <p style={{ color: "#667085", fontSize: 13 }}>No payments recorded yet.</p>
         ) : (
+          <>
           <div style={{ overflowX: "auto" }}>
             <table style={tableStyle}>
               <thead>
@@ -477,7 +498,7 @@ export function CustomersCreditTab({
                 </tr>
               </thead>
               <tbody>
-                {payments.map((p) => {
+                {paymentsPager.pageItems.map((p) => {
                   const isRefund = Number(p.amount) < 0;
                   return (
                     <tr key={p.id}>
@@ -501,6 +522,15 @@ export function CustomersCreditTab({
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={paymentsPager.page}
+            pageCount={paymentsPager.pageCount}
+            total={paymentsPager.total}
+            start={paymentsPager.start}
+            end={paymentsPager.end}
+            onPageChange={paymentsPager.setPage}
+          />
+          </>
         )}
       </section>
     </div>

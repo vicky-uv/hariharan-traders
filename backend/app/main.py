@@ -210,10 +210,13 @@ def get_inventory_txs(
     business_id: int,
     sku_id: int | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
     get_business_or_404(db, business_id)
-    return list_inventory_transactions(db, business_id, sku_id=sku_id, limit=limit)
+    return list_inventory_transactions(
+        db, business_id, sku_id=sku_id, limit=limit, offset=offset
+    )
 
 @app.post("/businesses/{business_id}/sales", response_model=SaleOut)
 def create_sale_endpoint(business_id: int, payload: SaleCreate, db: Session = Depends(get_db)):
@@ -226,10 +229,18 @@ def list_sales_endpoint(
     customer_id: int | None = Query(default=None),
     unpaid_only: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
     get_business_or_404(db, business_id)
-    return list_sales(db, business_id, customer_id=customer_id, unpaid_only=unpaid_only, limit=limit)
+    return list_sales(
+        db,
+        business_id,
+        customer_id=customer_id,
+        unpaid_only=unpaid_only,
+        limit=limit,
+        offset=offset,
+    )
 
 @app.get("/businesses/{business_id}/sales/{sale_id}", response_model=SaleOut)
 def get_sale_endpoint(business_id: int, sale_id: int, db: Session = Depends(get_db)):
@@ -294,7 +305,10 @@ def list_payments_endpoint(
     business_id: int,
     customer_id: int | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
     get_business_or_404(db, business_id)
-    return list_payments(db, business_id, customer_id=customer_id, limit=limit)
+    return list_payments(
+        db, business_id, customer_id=customer_id, limit=limit, offset=offset
+    )

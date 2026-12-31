@@ -22,6 +22,9 @@ import {
   tdStyle,
   thStyle,
 } from "../styles";
+import { Pagination, usePagination } from "./Pagination";
+
+const LEDGER_PAGE_SIZE = 25;
 
 type Props = {
   businessId: number;
@@ -60,6 +63,8 @@ export function InventoryTab({
   const [editWholesale, setEditWholesale] = useState("");
   const [editCost, setEditCost] = useState("");
   const [savingPrices, setSavingPrices] = useState(false);
+
+  const ledgerPager = usePagination(transactions, LEDGER_PAGE_SIZE);
 
   const effectiveSkuId = skuId || (skus[0] ? String(skus[0].id) : "");
   const selectedSku = skus.find((s) => String(s.id) === effectiveSkuId);
@@ -357,6 +362,7 @@ export function InventoryTab({
         {transactions.length === 0 ? (
           <p style={{ color: "#667085", fontSize: 13 }}>No stock movements yet.</p>
         ) : (
+          <>
           <div style={{ overflowX: "auto" }}>
             <table style={tableStyle}>
               <thead>
@@ -370,7 +376,7 @@ export function InventoryTab({
                 </tr>
               </thead>
               <tbody>
-                {transactions.map((tx) => {
+                {ledgerPager.pageItems.map((tx) => {
                   const isPositive = tx.quantity_change_packs >= 0;
                   return (
                     <tr key={tx.id}>
@@ -393,6 +399,15 @@ export function InventoryTab({
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={ledgerPager.page}
+            pageCount={ledgerPager.pageCount}
+            total={ledgerPager.total}
+            start={ledgerPager.start}
+            end={ledgerPager.end}
+            onPageChange={ledgerPager.setPage}
+          />
+          </>
         )}
       </section>
     </div>

@@ -225,7 +225,11 @@ def record_inventory_transaction(
 
 
 def list_inventory_transactions(
-    db: Session, business_id: int, sku_id: int | None = None, limit: int = 100
+    db: Session,
+    business_id: int,
+    sku_id: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[InventoryTransactionOut]:
     stmt = (
         select(InventoryTransaction, ProductSKU, Product.name, Supplier.name)
@@ -235,6 +239,7 @@ def list_inventory_transactions(
         .where(InventoryTransaction.business_id == business_id)
         .order_by(InventoryTransaction.created_at.desc(), InventoryTransaction.id.desc())
         .limit(limit)
+        .offset(offset)
     )
     if sku_id is not None:
         stmt = stmt.where(InventoryTransaction.sku_id == sku_id)
@@ -525,6 +530,7 @@ def list_sales(
     customer_id: int | None = None,
     unpaid_only: bool = False,
     limit: int = 100,
+    offset: int = 0,
 ) -> list[SaleOut]:
     stmt = (
         select(Sale)
@@ -532,6 +538,7 @@ def list_sales(
         .where(Sale.business_id == business_id)
         .order_by(Sale.created_at.desc(), Sale.id.desc())
         .limit(limit)
+        .offset(offset)
     )
     if customer_id is not None:
         stmt = stmt.where(Sale.customer_id == customer_id)
@@ -995,7 +1002,11 @@ def record_customer_payment(db: Session, business_id: int, payload: PaymentCreat
 
 
 def list_payments(
-    db: Session, business_id: int, customer_id: int | None = None, limit: int = 100
+    db: Session,
+    business_id: int,
+    customer_id: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[PaymentOut]:
     stmt = (
         select(Payment)
@@ -1003,6 +1014,7 @@ def list_payments(
         .where(Payment.business_id == business_id)
         .order_by(Payment.created_at.desc(), Payment.id.desc())
         .limit(limit)
+        .offset(offset)
     )
     if customer_id is not None:
         stmt = stmt.where(Payment.customer_id == customer_id)

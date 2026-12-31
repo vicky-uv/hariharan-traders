@@ -14,6 +14,7 @@ import {
   readError,
 } from "./types";
 import { buttonStyle, secondaryButtonStyle } from "./styles";
+import { fetchAllPages, fetchJson } from "./api";
 import { BillingTab } from "./components/BillingTab";
 import { InventoryTab } from "./components/InventoryTab";
 import { CustomersCreditTab } from "./components/CustomersCreditTab";
@@ -42,29 +43,21 @@ export default function Home() {
   const [kpiSalesTotal, setKpiSalesTotal] = useState<string>("0.00");
 
   const loadAll = useCallback(async (id: number) => {
-    const [prodRes, skuRes, custRes, supRes, txRes, saleRes, payRes] = await Promise.all([
-      fetch(`${API}/businesses/${id}/products`),
-      fetch(`${API}/businesses/${id}/skus`),
-      fetch(`${API}/businesses/${id}/customers`),
-      fetch(`${API}/businesses/${id}/suppliers`),
-      fetch(`${API}/businesses/${id}/inventory/transactions`),
-      fetch(`${API}/businesses/${id}/sales`),
-      fetch(`${API}/businesses/${id}/payments`),
-    ]);
-
-    for (const res of [prodRes, skuRes, custRes, supRes, txRes, saleRes, payRes]) {
-      if (!res.ok) throw new Error(await readError(res));
-    }
-
-    const [prodData, skuData, custData, supData, txData, saleData, payData] = await Promise.all([
-      prodRes.json(),
-      skuRes.json(),
-      custRes.json(),
-      supRes.json(),
-      txRes.json(),
-      saleRes.json(),
-      payRes.json(),
-    ]);
+    // Reference data sets are small and returned in full. The three history
+    // lists are paged through completely so the UI never silently truncates
+    // at the API's default/maximum page size.
+    const [prodData, skuData, custData, supData, txData, saleData, payData] =
+      await Promise.all([
+        fetchJson<Product[]>(`${API}/businesses/${id}/products`),
+        fetchJson<SKU[]>(`${API}/businesses/${id}/skus`),
+        fetchJson<Customer[]>(`${API}/businesses/${id}/customers`),
+        fetchJson<Supplier[]>(`${API}/businesses/${id}/suppliers`),
+        fetchAllPages<InventoryTransaction>(
+          `${API}/businesses/${id}/inventory/transactions`
+        ),
+        fetchAllPages<Sale>(`${API}/businesses/${id}/sales`),
+        fetchAllPages<Payment>(`${API}/businesses/${id}/payments`),
+      ]);
 
     setProducts(prodData);
     setSkus(skuData);

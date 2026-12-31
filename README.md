@@ -64,6 +64,19 @@ The test database (`hariharan_test`) is isolated from the development database.
 `backend/conftest.py` rewrites `DATABASE_URL` to that database and refuses to run
 if the resolved database is not the dedicated test database.
 
+## List pagination
+
+The history endpoints (`sales`, `payments`, `inventory/transactions`) accept
+`limit` (1–500, default 100) and `offset`. The frontend loads the **complete**
+history through `fetchAllPages()` in `frontend/app/api.ts`, which pages in
+chunks of 500, so the UI no longer silently truncates at the first 100 rows.
+The Bills, Inventory Ledger, Customers and Payments tables then paginate the
+already-loaded array client-side (25 rows per page) via the shared
+`components/Pagination.tsx`. The payment bill-picker and customer balances
+therefore still operate on the full loaded data. If the dataset grows very
+large, the next step is server-side filtering/pagination with
+`{items,total}` response envelopes.
+
 ## Database migrations (Alembic)
 
 The schema is versioned with [Alembic](https://alembic.sqlalchemy.org/).
