@@ -36,6 +36,12 @@ pnpm-debug.log*
 *.sqlite
 *.sqlite3
 
+# Database dumps / backups (may contain real customer data — never commit)
+backups/
+*.dump
+*.backup
+*.sql.gz
+
 # OS / editor
 .DS_Store
 Thumbs.db

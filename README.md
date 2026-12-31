@@ -133,3 +133,52 @@ the default model-created schema):
 docker compose exec -T db psql -U hariharan -d postgres -c "DROP DATABASE IF EXISTS hariharan_test WITH (FORCE);" -c "CREATE DATABASE hariharan_test;"
 docker compose run --rm api sh -c 'export DATABASE_URL=${DATABASE_URL%/*}/hariharan_test && alembic upgrade head && TEST_USE_ALEMBIC=1 pytest'
 ```
+
+## Backups & restore
+
+The database is the one irreplaceable asset (bills, khata/credit balances and
+the stock ledger), so automated backups are included. The `db` service
+bind-mounts `./backups` to `/backups` inside the container; dump files never
+enter git (`backups/` and `*.dump` are gitignored because they contain real
+customer data).
+
+```powershell
+# Create a compressed custom-format dump in .\backups (safe while the app runs)
+./scripts/backup-db.ps1
+
+# Keep 30 dumps and also copy each one to a synced cloud-drive / USB folder
+./scripts/backup-db.ps1 -Keep 30 -OffsiteDir "$env:USERPROFILE\OneDrive\HariharanBackups"
+
+# Register a Windows Scheduled Task that runs the backup daily at 21:00
+./scripts/install-backup-task.ps1
+#   custom time + offsite copy:
+#   ./scripts/install-backup-task.ps1 -Time "22:30" -OffsiteDir "$env:USERPROFILE\OneDrive\HariharanBackups"
+#   remove: Unregister-ScheduledTask -TaskName "HariharanTraders-DB-Backup" -Confirm:$false
+```
+
+**Verify a backup with a restore drill** (restores into a throwaway
+`hariharan_restore_check` database, prints row counts, then drops it — the real
+database is untouched):
+
+```powershell
+./scripts/restore-db.ps1 -DumpFile .\backups\hariharan-hariharan-20261231-210000.dump
+```
+
+A real disaster-recovery restore stops the API, restores with
+`--clean --if-exists`, and starts the API again (its container command runs
+`alembic upgrade head` first):
+
+```powershell
+./scripts/restore-db.ps1 -DumpFile .\backups\hariharan-hariharan-20261231-210000.dump -IntoProduction
+```
+
+Operational notes:
+
+- Backups on the same PC protect against accidental deletion and database
+  corruption, **not** against theft, disk failure or ransomware. Configure
+  `-OffsiteDir` to a OneDrive/Google Drive folder (or copy dumps to a USB disk)
+  for an offsite copy.
+- The scheduled task runs as the current Windows user and needs Docker Desktop
+  running; `-StartWhenAvailable` catches up a missed run after a shutdown.
+- A monthly manual restore drill is recommended — a backup you have never
+  restored is not a backup.

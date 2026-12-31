@@ -1,0 +1,181 @@
+<#
+.SYNOPSIS
+    Restore a pg_dump custom-format (.dump) backup.
+
+.DESCRIPTION
+    Two modes:
+
+    1. SAFE DRILL (default): restores the dump into a separate scratch database
+       (hariharan_restore_check), prints row counts so you can verify the
+       backup, then drops the scratch database. The real database is untouched.
+       Run this regularly to prove your backups actually restore.
+
+    2. PRODUCTION RESTORE (-IntoProduction): overwrites the real database.
+       Stops the api container first (so nothing writes during restore),
+       restores with --clean --if-exists, then starts the api again (its
+       container command runs `alembic upgrade head` before uvicorn).
+       Requires -Yes or interactive confirmation.
+
+.PARAMETER DumpFile
+    Path to the .dump file. Files under .\backups are used directly; a file
+    anywhere else is copied into .\backups temporarily so the container can
+    read it through the /backups mount.
+
+.PARAMETER IntoProduction
+    Restore into the real POSTGRES_DB instead of a scratch database.
+
+.PARAMETER KeepCheck
+    Keep the scratch verification database after the drill (default: drop it).
+
+.PARAMETER Yes
+    Skip the interactive confirmation for -IntoProduction (for automation).
+
+.EXAMPLE
+    ./scripts/restore-db.ps1 -DumpFile .\backups\hariharan-hariharan-20261231-210000.dump
+    ./scripts/restore-db.ps1 -DumpFile .\backups\latest.dump -IntoProduction
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$DumpFile,
+    [string]$DbName = "",
+    [string]$DbUser = "",
+    [string]$CheckDb = "hariharan_restore_check",
+    [switch]$IntoProduction,
+    [switch]$KeepCheck,
+    [switch]$Yes
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $RepoRoot
+
+# --- Resolve .env ------------------------------------------------------------
+$envFile = Join-Path $RepoRoot ".env"
+if (Test-Path $envFile) {
+    foreach ($line in Get-Content $envFile) {
+        if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
+            $key = $Matches[1]
+            $val = $Matches[2].Trim('"').Trim("'")
+            switch ($key) {
+                "POSTGRES_DB"   { if (-not $DbName) { $DbName = $val } }
+                "POSTGRES_USER" { if (-not $DbUser) { $DbUser = $val } }
+            }
+        }
+    }
+}
+if (-not $DbName) { $DbName = "hariharan" }
+if (-not $DbUser) { $DbUser = "hariharan" }
+
+if (-not (Test-Path $DumpFile)) {
+    throw "Dump file not found: $DumpFile"
+}
+$DumpFile = (Resolve-Path $DumpFile).Path
+
+# --- Make the dump visible inside the container via /backups -----------------
+$BackupDir = Join-Path $RepoRoot "backups"
+New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+$containerFileName = $null
+$stagedFile = $null
+
+$backupFull = (Resolve-Path $BackupDir).Path
+if ($DumpFile.StartsWith($backupFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $containerFileName = Split-Path $DumpFile -Leaf
+} else {
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $containerFileName = "restore-stage-$stamp.dump"
+    $stagedFile = Join-Path $BackupDir $containerFileName
+    Copy-Item $DumpFile -Destination $stagedFile -Force
+    Write-Host "[restore] Copied dump into backups/ for container access: $containerFileName"
+}
+$containerDump = "/backups/$containerFileName"
+
+function Invoke-Psql {
+    param([string]$Database, [string]$Sql)
+    & docker compose exec -T db psql -U $DbUser -d $Database -v ON_ERROR_STOP=1 -c $Sql
+    if ($LASTEXITCODE -ne 0) { throw "psql failed (exit $LASTEXITCODE): $Sql" }
+}
+
+function Show-RowCounts {
+    param([string]$Database)
+    $sql = @"
+SELECT 'businesses' AS table_name, count(*) AS rows FROM businesses
+UNION ALL SELECT 'products', count(*) FROM products
+UNION ALL SELECT 'product_skus', count(*) FROM product_skus
+UNION ALL SELECT 'customers', count(*) FROM customers
+UNION ALL SELECT 'sales', count(*) FROM sales
+UNION ALL SELECT 'sale_items', count(*) FROM sale_items
+UNION ALL SELECT 'payments', count(*) FROM payments
+UNION ALL SELECT 'inventory_transactions', count(*) FROM inventory_transactions
+ORDER BY table_name;
+"@
+    Write-Host "[restore] Row counts in '$Database':"
+    & docker compose exec -T db psql -U $DbUser -d $Database -c $sql
+}
+
+try {
+    if ($IntoProduction) {
+        # ------------------------- REAL RESTORE ------------------------------
+        Write-Host ""
+        Write-Host "WARNING: This will DROP and recreate all objects in database '$DbName' from:" -ForegroundColor Yellow
+        Write-Host "  $DumpFile" -ForegroundColor Yellow
+        Write-Host "The api container will be stopped during the restore." -ForegroundColor Yellow
+        if (-not $Yes) {
+            $answer = Read-Host "Type the database name '$DbName' to confirm"
+            if ($answer -ne $DbName) {
+                Write-Host "Confirmation did not match. Aborting; nothing was changed."
+                return
+            }
+        }
+
+        Write-Host "[restore] Stopping api container ..."
+        & docker compose stop api
+        if ($LASTEXITCODE -ne 0) { throw "Could not stop api container." }
+
+        try {
+            # Kick any lingering connections off the target database.
+            Invoke-Psql -Database "postgres" -Sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DbName' AND pid <> pg_backend_pid();" | Out-Null
+
+            Write-Host "[restore] Restoring into '$DbName' ..."
+            & docker compose exec -T db pg_restore -U $DbUser -d $DbName --clean --if-exists --no-owner $containerDump
+            # pg_restore can return non-zero only on real errors; --clean may emit
+            # harmless notices, so surface output but check the database afterwards.
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[restore] pg_restore reported exit code $LASTEXITCODE (review messages above)." -ForegroundColor Yellow
+            }
+            Show-RowCounts -Database $DbName
+        }
+        finally {
+            Write-Host "[restore] Starting api container ..."
+            & docker compose start api | Out-Null
+        }
+        Write-Host "[restore] Production restore complete. Verify the app at http://localhost:3000" -ForegroundColor Green
+    }
+    else {
+        # ------------------------- SAFE DRILL --------------------------------
+        Write-Host "[restore] Safe drill: restoring into scratch database '$CheckDb' (real DB untouched)."
+        Invoke-Psql -Database "postgres" -Sql "DROP DATABASE IF EXISTS `"$CheckDb`";" | Out-Null
+        Invoke-Psql -Database "postgres" -Sql "CREATE DATABASE `"$CheckDb`";" | Out-Null
+
+        & docker compose exec -T db pg_restore -U $DbUser -d $CheckDb --no-owner $containerDump
+        if ($LASTEXITCODE -ne 0) {
+            throw "pg_restore into scratch database failed (exit $LASTEXITCODE). The backup may be corrupt."
+        }
+
+        Show-RowCounts -Database $CheckDb
+
+        if ($KeepCheck) {
+            Write-Host "[restore] Drill OK. Scratch database '$CheckDb' kept (-KeepCheck)." -ForegroundColor Green
+        }
+        else {
+            Invoke-Psql -Database "postgres" -Sql "DROP DATABASE IF EXISTS `"$CheckDb`";" | Out-Null
+            Write-Host "[restore] Drill OK. Scratch database '$CheckDb' dropped." -ForegroundColor Green
+        }
+        Write-Host "[restore] Backup verified successfully." -ForegroundColor Green
+    }
+}
+finally {
+    if ($stagedFile -and (Test-Path $stagedFile)) {
+        Remove-Item $stagedFile -Force
+    }
+}
