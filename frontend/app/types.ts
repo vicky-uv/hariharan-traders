@@ -27,6 +27,7 @@ export type Customer = {
   name: string;
   phone: string | null;
   customer_type: "retail" | "wholesale";
+  opening_balance: string;
   total_billed: string;
   total_paid: string;
   outstanding_balance: string;
@@ -137,13 +138,20 @@ export type Payment = {
 };
 
 export type CustomerStatementEntry = {
-  entry_type: "bill" | "payment" | "refund" | "cancelled_bill";
+  entry_type: "bill" | "payment" | "refund" | "cancelled_bill" | "opening_balance";
   date: string;
   reference: string;
   description: string;
   debit: string;
   credit: string;
   running_balance: string;
+};
+
+export type StocktakeResult = {
+  previous_packs: number;
+  counted_packs: number;
+  delta_packs: number;
+  transaction: InventoryTransaction | null;
 };
 
 export type CustomerStatement = {

@@ -5,6 +5,7 @@ import {
   API,
   InventoryTransaction,
   SKU,
+  StocktakeResult,
   Supplier,
   formatDateTime,
   formatMoney,
@@ -25,6 +26,16 @@ import {
 import { Pagination, usePagination } from "./Pagination";
 
 const LEDGER_PAGE_SIZE = 25;
+
+const TX_TYPE_LABELS: Record<string, string> = {
+  purchase_in: "Purchase In",
+  opening_stock: "Opening Stock",
+  adjustment_in: "Adjustment (+)",
+  adjustment_out: "Adjustment (−)",
+  sale_out: "Sale",
+  sale_return_in: "Sale Return",
+  sale_cancel_in: "Cancel Restock",
+};
 
 type Props = {
   businessId: number;
@@ -64,7 +75,21 @@ export function InventoryTab({
   const [editCost, setEditCost] = useState("");
   const [savingPrices, setSavingPrices] = useState(false);
 
+  const [stocktakeSkuId, setStocktakeSkuId] = useState("");
+  const [countedPacks, setCountedPacks] = useState("");
+  const [stocktakeNote, setStocktakeNote] = useState("");
+  const [savingStocktake, setSavingStocktake] = useState(false);
+
   const ledgerPager = usePagination(transactions, LEDGER_PAGE_SIZE);
+
+  const effectiveStocktakeSkuId =
+    stocktakeSkuId || (skus[0] ? String(skus[0].id) : "");
+  const stocktakeSku = skus.find((s) => String(s.id) === effectiveStocktakeSkuId);
+  const countedNumber = countedPacks === "" ? NaN : Number(countedPacks);
+  const stocktakeDelta =
+    stocktakeSku && Number.isFinite(countedNumber) && countedPacks !== ""
+      ? countedNumber - stocktakeSku.stock_packs
+      : null;
 
   const effectiveSkuId = skuId || (skus[0] ? String(skus[0].id) : "");
   const selectedSku = skus.find((s) => String(s.id) === effectiveSkuId);
@@ -129,6 +154,45 @@ export function InventoryTab({
       onError(err instanceof Error ? err.message : "Could not add supplier");
     } finally {
       setSavingSupplier(false);
+    }
+  }
+
+  async function handleStocktake(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!stocktakeSku || !Number.isFinite(countedNumber) || countedNumber < 0) return;
+    onError("");
+    onNotice("");
+    setSavingStocktake(true);
+    try {
+      const response = await fetch(
+        `${API}/businesses/${businessId}/inventory/stocktake`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sku_id: Number(effectiveStocktakeSkuId),
+            counted_packs: Math.trunc(countedNumber),
+            note: stocktakeNote.trim() || null,
+          }),
+        }
+      );
+      if (!response.ok) throw new Error(await readError(response));
+      const result: StocktakeResult = await response.json();
+      await onRefresh();
+      setCountedPacks("");
+      setStocktakeNote("");
+      if (result.delta_packs === 0) {
+        onNotice(`Stocktake for ${stocktakeSku.sku}: count matches system stock (${result.counted_packs} packs). No adjustment needed.`);
+      } else {
+        const sign = result.delta_packs > 0 ? "+" : "";
+        onNotice(
+          `Stocktake saved for ${stocktakeSku.sku}: system ${result.previous_packs} → counted ${result.counted_packs}, adjustment ${sign}${result.delta_packs} packs.`
+        );
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Could not save stocktake");
+    } finally {
+      setSavingStocktake(false);
     }
   }
 
@@ -266,6 +330,107 @@ export function InventoryTab({
             )}
           </section>
         )}
+
+        <form onSubmit={handleStocktake} style={panelStyle}>
+          <h2 style={headingStyle}>Stocktake / Physical Count</h2>
+          <p style={descriptionStyle}>
+            Count the bags physically on the shelf and enter the absolute number. The
+            system posts the gain or loss adjustment automatically — ideal for opening
+            stock verification and periodic counts.
+          </p>
+          <label style={{ display: "block", marginBottom: 12 }}>
+            <span style={labelStyle}>Package SKU</span>
+            <select
+              required
+              value={effectiveStocktakeSkuId}
+              onChange={(e) => setStocktakeSkuId(e.target.value)}
+              style={inputStyle}
+            >
+              {skus.length === 0 && <option value="">Add a SKU in Catalog first</option>}
+              {skus.map((sku) => (
+                <option key={sku.id} value={sku.id}>
+                  {sku.product_name} · {sku.sku} ({sku.stock_packs} packs)
+                </option>
+              ))}
+            </select>
+          </label>
+          {stocktakeSku && (
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                gap: 8,
+                flexWrap: "wrap",
+                background: "#f9fafb",
+                border: "1px solid #eaecf0",
+                borderRadius: 8,
+                padding: "8px 12px",
+                fontSize: 13,
+                color: "#344054",
+                marginBottom: 12,
+              }}
+            >
+              <span>
+                System stock: <strong>{stocktakeSku.stock_packs} packs</strong>
+              </span>
+              <span>{Number(stocktakeSku.stock_kg).toLocaleString("en-IN")} kg</span>
+            </div>
+          )}
+          <label style={{ display: "block", marginBottom: 10 }}>
+            <span style={labelStyle}>Physical count (packs on shelf)</span>
+            <input
+              required
+              type="number"
+              min="0"
+              step="1"
+              inputMode="numeric"
+              placeholder="e.g. 42"
+              value={countedPacks}
+              onChange={(e) => setCountedPacks(e.target.value)}
+              style={inputStyle}
+            />
+          </label>
+          {stocktakeDelta !== null && stocktakeSku && (
+            <div
+              style={{
+                borderRadius: 8,
+                padding: "8px 12px",
+                fontSize: 13,
+                fontWeight: 600,
+                marginBottom: 12,
+                background:
+                  stocktakeDelta === 0 ? "#f2f4f7" : stocktakeDelta > 0 ? "#ecfdf3" : "#fef3f2",
+                color:
+                  stocktakeDelta === 0 ? "#475467" : stocktakeDelta > 0 ? "#027a48" : "#b42318",
+              }}
+            >
+              {stocktakeDelta === 0
+                ? "Matches system stock — no adjustment."
+                : `${stocktakeDelta > 0 ? "Gain +" : "Loss "}${stocktakeDelta} pack${
+                    Math.abs(stocktakeDelta) === 1 ? "" : "s"
+                  } (${(Math.abs(stocktakeDelta) * Number(stocktakeSku.pack_size_kg)).toFixed(1)} kg)`}
+            </div>
+          )}
+          <label style={{ display: "block", marginBottom: 14 }}>
+            <span style={labelStyle}>Count note (optional)</span>
+            <input
+              maxLength={500}
+              placeholder="e.g. Year-end count, damaged bags removed"
+              value={stocktakeNote}
+              onChange={(e) => setStocktakeNote(e.target.value)}
+              style={inputStyle}
+            />
+          </label>
+          <button
+            disabled={savingStocktake || skus.length === 0 || stocktakeDelta === null}
+            style={{
+              ...buttonStyle,
+              opacity: savingStocktake || skus.length === 0 || stocktakeDelta === null ? 0.6 : 1,
+            }}
+          >
+            {savingStocktake ? "Saving count…" : "Save stocktake"}
+          </button>
+        </form>
       </section>
 
       <section style={panelStyle}>
@@ -385,7 +550,7 @@ export function InventoryTab({
                         <strong>{tx.sku}</strong>
                         <div style={{ fontSize: 12, color: "#667085" }}>{tx.product_name}</div>
                       </td>
-                      <td style={tdStyle}>{tx.transaction_type}</td>
+                      <td style={tdStyle}>{TX_TYPE_LABELS[tx.transaction_type] ?? tx.transaction_type}</td>
                       <td style={{ ...tdStyle, fontWeight: 700, color: isPositive ? "#027a48" : "#b42318" }}>
                         {isPositive ? `+${tx.quantity_change_packs}` : tx.quantity_change_packs}
                       </td>

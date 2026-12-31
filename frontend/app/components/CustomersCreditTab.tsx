@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   API,
   Customer,
@@ -51,7 +52,13 @@ export function CustomersCreditTab({
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [customerType, setCustomerType] = useState<"retail" | "wholesale">("retail");
+  const [newOpening, setNewOpening] = useState("");
   const [savingCustomer, setSavingCustomer] = useState(false);
+
+  const [openingEditor, setOpeningEditor] = useState<Customer | null>(null);
+  const [openingAmount, setOpeningAmount] = useState("");
+  const [openingDate, setOpeningDate] = useState("");
+  const [savingOpening, setSavingOpening] = useState(false);
 
   const [payCustomerId, setPayCustomerId] = useState("");
   const [paySaleId, setPaySaleId] = useState("");
@@ -137,6 +144,7 @@ export function CustomersCreditTab({
           name: name.trim(),
           phone: phone.trim() || null,
           customer_type: customerType,
+          opening_balance: newOpening === "" ? null : newOpening,
         }),
       });
       if (!response.ok) throw new Error(await readError(response));
@@ -144,7 +152,12 @@ export function CustomersCreditTab({
       await onRefresh();
       setName("");
       setPhone("");
-      onNotice(`${created.name} (${created.customer_type}) added.`);
+      setNewOpening("");
+      onNotice(
+        Number(created.opening_balance) > 0
+          ? `${created.name} added with opening due ${formatMoney(created.opening_balance)}.`
+          : `${created.name} (${created.customer_type}) added.`
+      );
     } catch (err) {
       onError(err instanceof Error ? err.message : "Could not add customer");
     } finally {
@@ -192,6 +205,51 @@ export function CustomersCreditTab({
     setPayAmount(customer.outstanding_balance);
   }
 
+  function openOpeningEditor(customer: Customer) {
+    setOpeningEditor(customer);
+    setOpeningAmount(
+      customer.opening_balance && Number(customer.opening_balance) > 0
+        ? customer.opening_balance
+        : ""
+    );
+    setOpeningDate("");
+    onError("");
+  }
+
+  async function saveOpeningBalance(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!openingEditor) return;
+    onError("");
+    onNotice("");
+    setSavingOpening(true);
+    try {
+      const response = await fetch(
+        `${API}/businesses/${businessId}/customers/${openingEditor.id}/opening-balance`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            amount: openingAmount === "" ? 0 : openingAmount,
+            opening_date: openingDate || null,
+          }),
+        }
+      );
+      if (!response.ok) throw new Error(await readError(response));
+      const updated: Customer = await response.json();
+      await onRefresh();
+      setOpeningEditor(null);
+      onNotice(
+        Number(updated.opening_balance) > 0
+          ? `Opening balance for ${updated.name} set to ${formatMoney(updated.opening_balance)}.`
+          : `Opening balance for ${updated.name} cleared.`
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Could not save opening balance");
+    } finally {
+      setSavingOpening(false);
+    }
+  }
+
   return (
     <div style={{ display: "grid", gap: 20 }}>
       <section style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 18 }}>
@@ -215,6 +273,21 @@ export function CustomersCreditTab({
               </select>
             </label>
           </div>
+          <label style={{ display: "block", marginBottom: 14 }}>
+            <span style={labelStyle}>Opening credit / old udhaar due (₹, optional)</span>
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              placeholder="0.00"
+              value={newOpening}
+              onChange={(e) => setNewOpening(e.target.value)}
+              style={inputStyle}
+            />
+            <span style={{ fontSize: 12, color: "#667085", display: "block", marginTop: 4 }}>
+              Amount this customer already owed before you started using the app. It is collected first when recording payments.
+            </span>
+          </label>
           <button disabled={savingCustomer} style={{ ...buttonStyle, opacity: savingCustomer ? 0.6 : 1 }}>
             {savingCustomer ? "Saving…" : "Add customer"}
           </button>
@@ -293,8 +366,9 @@ export function CustomersCreditTab({
                     {statement.customer.phone ? ` · ${statement.customer.phone}` : ""}
                   </p>
                   <p style={{ margin: "6px 0 0", fontSize: 13, color: "#475467" }}>
-                    Total Billed: <strong>{formatMoney(statement.customer.total_billed)}</strong> · Total Paid:{" "}
-                    <strong style={{ color: "#027a48" }}>{formatMoney(statement.customer.total_paid)}</strong> · Pending Due:{" "}
+                    Opening Due: <strong>{formatMoney(statement.customer.opening_balance)}</strong> · Bills:{" "}
+                    <strong>{formatMoney(statement.customer.total_billed)}</strong> · Paid:{" "}
+                    <strong style={{ color: "#027a48" }}>{formatMoney(statement.customer.total_paid)}</strong> · Pending:{" "}
                     <strong style={{ color: Number(statement.customer.outstanding_balance) > 0 ? "#b42318" : "#027a48" }}>
                       {formatMoney(statement.customer.outstanding_balance)}
                     </strong>
@@ -398,6 +472,7 @@ export function CustomersCreditTab({
                   <th style={thStyle}>Customer</th>
                   <th style={thStyle}>Type</th>
                   <th style={thStyle}>Phone</th>
+                  <th style={thStyle}>Opening Balance</th>
                   <th style={thStyle}>Total Billed</th>
                   <th style={thStyle}>Total Paid</th>
                   <th style={thStyle}>Outstanding Due</th>
@@ -425,6 +500,9 @@ export function CustomersCreditTab({
                         </span>
                       </td>
                       <td style={tdStyle}>{c.phone || "—"}</td>
+                      <td style={{ ...tdStyle, color: Number(c.opening_balance) > 0 ? "#b54708" : "#98a2b3", fontWeight: Number(c.opening_balance) > 0 ? 600 : 400 }}>
+                        {Number(c.opening_balance) > 0 ? formatMoney(c.opening_balance) : "—"}
+                      </td>
                       <td style={tdStyle}>{formatMoney(c.total_billed)}</td>
                       <td style={tdStyle}>{formatMoney(c.total_paid)}</td>
                       <td style={{ ...tdStyle, fontWeight: 700, color: hasDue ? "#b42318" : "#027a48" }}>
@@ -434,6 +512,9 @@ export function CustomersCreditTab({
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           <button type="button" onClick={() => openStatement(c.id)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
                             Statement
+                          </button>
+                          <button type="button" onClick={() => openOpeningEditor(c)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
+                            {Number(c.opening_balance) > 0 ? "Edit Opening" : "Set Opening"}
                           </button>
                           {hasDue && (
                             <>
@@ -533,6 +614,106 @@ export function CustomersCreditTab({
           </>
         )}
       </section>
+
+      {openingEditor &&
+        createPortal(
+          <div
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !savingOpening) setOpeningEditor(null);
+            }}
+            style={{
+              position: "fixed",
+              inset: 0,
+              background: "rgba(16,24,40,0.55)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 16,
+              zIndex: 1100,
+            }}
+          >
+            <form
+              onSubmit={saveOpeningBalance}
+              style={{
+                width: "100%",
+                maxWidth: 440,
+                background: "white",
+                borderRadius: 14,
+                padding: 24,
+                boxShadow: "0 24px 60px rgba(16,24,40,0.30)",
+                boxSizing: "border-box",
+              }}
+            >
+              <h3 style={{ margin: "0 0 4px", fontSize: 18, color: "#101828" }}>
+                Opening balance
+              </h3>
+              <p style={{ margin: "0 0 16px", fontSize: 13, color: "#667085" }}>
+                Pre-existing credit (old udhaar) for{" "}
+                <strong>{openingEditor.name}</strong> carried into the app. It is
+                collected first by auto-allocated payments and appears as the first
+                line of the khata statement.
+              </p>
+              <label style={{ display: "block", marginBottom: 12 }}>
+                <span style={labelStyle}>Opening due amount (₹)</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  autoFocus
+                  required
+                  placeholder="0.00"
+                  value={openingAmount}
+                  onChange={(e) => setOpeningAmount(e.target.value)}
+                  style={inputStyle}
+                />
+                <span style={{ fontSize: 12, color: "#667085", display: "block", marginTop: 4 }}>
+                  Enter 0 to clear an opening balance that has no payments against it.
+                </span>
+              </label>
+              <label style={{ display: "block", marginBottom: 14 }}>
+                <span style={labelStyle}>As-of date (optional)</span>
+                <input
+                  type="date"
+                  value={openingDate}
+                  onChange={(e) => setOpeningDate(e.target.value)}
+                  style={inputStyle}
+                />
+              </label>
+              <div
+                style={{
+                  background: "#fffaeb",
+                  border: "1px solid #fedf89",
+                  color: "#b54708",
+                  borderRadius: 8,
+                  padding: "8px 12px",
+                  fontSize: 12,
+                  marginBottom: 16,
+                }}
+              >
+                The opening balance cannot be edited after a payment is allocated
+                against it.
+              </div>
+              <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  onClick={() => setOpeningEditor(null)}
+                  disabled={savingOpening}
+                  style={secondaryButtonStyle}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingOpening}
+                  style={{ ...buttonStyle, opacity: savingOpening ? 0.6 : 1 }}
+                >
+                  {savingOpening ? "Saving…" : "Save opening balance"}
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
