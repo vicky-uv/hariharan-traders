@@ -33,6 +33,8 @@ from .schemas import (
     SaleItemOut,
     SaleOut,
     SaleReturnRequest,
+    StocktakeCreate,
+    StocktakeResultOut,
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -103,6 +105,8 @@ def list_customers_with_balances(
         return []
 
     customer_ids = [c.id for c in customers]
+    # App bills only — the synthetic opening-balance sale is tracked separately
+    # so "total billed" reflects bills created inside the system.
     billed_rows = db.execute(
         select(
             Sale.customer_id,
@@ -112,10 +116,23 @@ def list_customers_with_balances(
             Sale.business_id == business_id,
             Sale.customer_id.in_(customer_ids),
             Sale.status != "cancelled",
+            Sale.is_opening.is_(False),
         )
         .group_by(Sale.customer_id)
     ).all()
     billed_map = {cid: Decimal(total) for cid, total in billed_rows}
+
+    opening_rows = db.execute(
+        select(Sale.customer_id, func.coalesce(func.sum(Sale.total_amount), 0))
+        .where(
+            Sale.business_id == business_id,
+            Sale.customer_id.in_(customer_ids),
+            Sale.status != "cancelled",
+            Sale.is_opening.is_(True),
+        )
+        .group_by(Sale.customer_id)
+    ).all()
+    opening_map = {cid: Decimal(total) for cid, total in opening_rows}
 
     paid_rows = db.execute(
         select(Payment.customer_id, func.coalesce(func.sum(Payment.amount), 0))
@@ -130,6 +147,7 @@ def list_customers_with_balances(
     result: list[CustomerOut] = []
     for c in customers:
         billed = billed_map.get(c.id, Decimal("0.00")).quantize(Decimal("0.01"))
+        opening = opening_map.get(c.id, Decimal("0.00")).quantize(Decimal("0.01"))
         paid = paid_map.get(c.id, Decimal("0.00")).quantize(Decimal("0.01"))
         result.append(
             CustomerOut(
@@ -137,12 +155,101 @@ def list_customers_with_balances(
                 name=c.name,
                 phone=c.phone,
                 customer_type=c.customer_type,
+                opening_balance=opening,
                 total_billed=billed,
                 total_paid=paid,
-                outstanding_balance=(billed - paid).quantize(Decimal("0.01")),
+                outstanding_balance=(opening + billed - paid).quantize(Decimal("0.01")),
             )
         )
     return result
+
+
+def upsert_customer_opening_balance(
+    db: Session,
+    business_id: int,
+    customer_id: int,
+    amount: Decimal,
+    opening_date: date | None = None,
+) -> CustomerOut:
+    """Create/update/delete the synthetic opening-balance sale for a customer.
+
+    The opening balance is stored as an item-less Sale with ``is_opening=True``
+    so it automatically participates in receivable totals, FIFO allocation and
+    statements. It can be edited freely until a payment is allocated against
+    it; afterwards the books must be corrected through payments/refunds.
+    """
+    customer = db.scalar(
+        select(Customer).where(
+            Customer.id == customer_id,
+            Customer.business_id == business_id,
+            Customer.is_active.is_(True),
+        )
+    )
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found for this business")
+
+    opening_sale = db.scalar(
+        select(Sale).where(
+            Sale.business_id == business_id,
+            Sale.customer_id == customer.id,
+            Sale.is_opening.is_(True),
+        )
+    )
+
+    amount = Decimal(amount).quantize(Decimal("0.01"))
+    opening_dt = datetime.combine(
+        opening_date or datetime.now(IST).date(), time.min, tzinfo=IST
+    )
+
+    if opening_sale is not None:
+        allocated = Decimal(
+            db.scalar(
+                select(func.coalesce(func.sum(PaymentAllocation.amount), 0)).where(
+                    PaymentAllocation.sale_id == opening_sale.id
+                )
+            )
+            or 0
+        ).quantize(Decimal("0.01"))
+        if allocated > Decimal("0.00"):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Opening balance cannot be changed after payments have been "
+                    "allocated against it. Reverse the related payment first, or "
+                    "record a separate adjustment."
+                ),
+            )
+
+    if amount <= Decimal("0.00"):
+        if opening_sale is not None:
+            db.delete(opening_sale)
+            db.commit()
+    elif opening_sale is None:
+        opening_sale = Sale(
+            business_id=business_id,
+            customer_id=customer.id,
+            bill_number=f"OPEN-{customer.id}",
+            channel="in_store",
+            status="confirmed",
+            is_opening=True,
+            subtotal_amount=amount,
+            discount_amount=Decimal("0.00"),
+            extra_charges=Decimal("0.00"),
+            total_amount=amount,
+            returned_amount=Decimal("0.00"),
+            notes="Opening balance brought forward (pre-system credit)",
+            created_at=opening_dt,
+        )
+        db.add(opening_sale)
+        db.commit()
+    else:
+        opening_sale.total_amount = amount
+        opening_sale.subtotal_amount = amount
+        opening_sale.created_at = opening_dt
+        db.commit()
+
+    refreshed = list_customers_with_balances(db, business_id)
+    return next(row for row in refreshed if row.id == customer.id)
 
 
 def record_inventory_transaction(
@@ -221,6 +328,90 @@ def record_inventory_transaction(
         reference_id=tx.reference_id,
         note=tx.note,
         created_at=tx.created_at,
+    )
+
+
+def record_stocktake(
+    db: Session, business_id: int, payload: StocktakeCreate
+) -> StocktakeResultOut:
+    """Record a physical-count stocktake.
+
+    The shop enters the absolute number of packs found on the shelf; the
+    signed difference against the ledger balance is posted as an
+    adjustment_in/adjustment_out row, so the ledger stays the single source of
+    truth and every correction is auditable.
+    """
+    sku_row = db.execute(
+        select(ProductSKU, Product.name)
+        .join(Product, Product.id == ProductSKU.product_id)
+        .where(
+            ProductSKU.id == payload.sku_id,
+            ProductSKU.business_id == business_id,
+            ProductSKU.is_active.is_(True),
+        )
+        .with_for_update()
+    ).first()
+    if not sku_row:
+        raise HTTPException(status_code=404, detail="SKU not found for this business")
+    sku, product_name = sku_row
+
+    previous_packs = get_sku_stock_map(db, business_id, [sku.id]).get(sku.id, 0)
+    counted_packs = int(payload.counted_packs)
+    delta = counted_packs - previous_packs
+
+    if delta == 0:
+        return StocktakeResultOut(
+            previous_packs=previous_packs,
+            counted_packs=counted_packs,
+            delta_packs=0,
+            transaction=None,
+        )
+
+    tx_type = "adjustment_in" if delta > 0 else "adjustment_out"
+    user_note = payload.note.strip() if payload.note and payload.note.strip() else None
+    auto_note = (
+        f"Stocktake: counted {counted_packs} packs vs system {previous_packs}; "
+        f"adjustment {delta:+d}."
+    )
+    note = f"{auto_note} {user_note}" if user_note else auto_note
+
+    tx = InventoryTransaction(
+        business_id=business_id,
+        sku_id=sku.id,
+        transaction_type=tx_type,
+        quantity_change_packs=delta,
+        reference_type="stocktake",
+        note=note,
+    )
+    db.add(tx)
+    db.commit()
+    db.refresh(tx)
+
+    weight_change = (Decimal(tx.quantity_change_packs) * sku.pack_size_kg).quantize(
+        Decimal("0.001")
+    )
+    tx_out = InventoryTransactionOut(
+        id=tx.id,
+        sku_id=tx.sku_id,
+        sku=sku.sku,
+        product_name=product_name,
+        pack_size_kg=sku.pack_size_kg,
+        supplier_id=None,
+        supplier_name=None,
+        transaction_type=tx.transaction_type,
+        quantity_change_packs=tx.quantity_change_packs,
+        weight_change_kg=weight_change,
+        unit_cost=None,
+        reference_type=tx.reference_type,
+        reference_id=tx.reference_id,
+        note=tx.note,
+        created_at=tx.created_at,
+    )
+    return StocktakeResultOut(
+        previous_packs=previous_packs,
+        counted_packs=counted_packs,
+        delta_packs=delta,
+        transaction=tx_out,
     )
 
 
@@ -535,7 +726,7 @@ def list_sales(
     stmt = (
         select(Sale)
         .options(selectinload(Sale.items), selectinload(Sale.allocations))
-        .where(Sale.business_id == business_id)
+        .where(Sale.business_id == business_id, Sale.is_opening.is_(False))
         .order_by(Sale.created_at.desc(), Sale.id.desc())
         .limit(limit)
         .offset(offset)
@@ -572,6 +763,11 @@ def return_sale_items(
     )
     if not sale:
         raise HTTPException(status_code=404, detail="Bill not found")
+    if sale.is_opening:
+        raise HTTPException(
+            status_code=400,
+            detail="Opening-balance records cannot be returned; update the customer's opening balance instead.",
+        )
     if sale.status == "cancelled":
         raise HTTPException(status_code=409, detail="Cancelled bills cannot accept partial returns")
 
@@ -678,6 +874,11 @@ def cancel_sale(
     )
     if not sale:
         raise HTTPException(status_code=404, detail="Bill not found")
+    if sale.is_opening:
+        raise HTTPException(
+            status_code=400,
+            detail="Opening-balance records cannot be cancelled; update or clear the customer's opening balance instead.",
+        )
     if sale.status == "cancelled":
         raise HTTPException(status_code=409, detail="Bill is already cancelled")
 
@@ -795,6 +996,7 @@ def get_period_summary(
             .options(selectinload(Sale.items), selectinload(Sale.allocations))
             .where(
                 Sale.business_id == business_id,
+                Sale.is_opening.is_(False),
                 Sale.created_at >= start_dt,
                 Sale.created_at < end_dt,
             )
@@ -923,7 +1125,9 @@ def record_customer_payment(db: Session, business_id: int, payload: PaymentCreat
             Sale.customer_id == customer.id,
             Sale.status != "cancelled",
         )
-        .order_by(Sale.created_at.asc(), Sale.id.asc())
+        # Opening balance is the oldest pre-system debt and is always cleared
+        # first, regardless of the date chosen when it was entered.
+        .order_by(Sale.is_opening.desc(), Sale.created_at.asc(), Sale.id.asc())
         .with_for_update()
     )
     if payload.sale_id is not None:
@@ -1092,8 +1296,27 @@ def get_customer_statement(
 
     raw_events: list[tuple[datetime, int, int, dict]] = []
     total_billed = Decimal("0.00")
+    opening_total = Decimal("0.00")
     for sale in sales:
         bill_no = sale.bill_number or f"HT-{sale.id:05d}"
+        if sale.is_opening:
+            opening_amount = max(
+                Decimal("0.00"),
+                (Decimal(sale.total_amount) - Decimal(sale.returned_amount or 0)).quantize(Decimal("0.01")),
+            )
+            opening_total += opening_amount
+            raw_events.append((
+                sale.created_at, -1, sale.id,
+                {
+                    "entry_type": "opening_balance",
+                    "reference": bill_no,
+                    "description": "Opening balance brought forward (pre-system credit)",
+                    "debit": opening_amount,
+                    "credit": Decimal("0.00"),
+                },
+            ))
+            continue
+
         net_packs = sum(max(0, int(i.quantity_packs) - int(i.returned_packs or 0)) for i in sale.items)
         if sale.status == "cancelled":
             raw_events.append((
@@ -1184,8 +1407,9 @@ def get_customer_statement(
         name=customer.name,
         phone=customer.phone,
         customer_type=customer.customer_type,
+        opening_balance=opening_total.quantize(Decimal("0.01")),
         total_billed=total_billed.quantize(Decimal("0.01")),
         total_paid=total_paid.quantize(Decimal("0.01")),
-        outstanding_balance=(total_billed - total_paid).quantize(Decimal("0.01")),
+        outstanding_balance=(opening_total + total_billed - total_paid).quantize(Decimal("0.01")),
     )
     return CustomerStatementOut(customer=customer_out, entries=entries)

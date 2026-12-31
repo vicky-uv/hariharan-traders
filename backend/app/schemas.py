@@ -59,6 +59,12 @@ class CustomerCreate(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     phone: str | None = Field(default=None, max_length=25)
     customer_type: Literal["retail", "wholesale"] = "retail"
+    # Optional pre-existing credit (udhaar) at go-live. Stored as a synthetic
+    # opening-balance sale so the existing FIFO/statement logic handles it.
+    opening_balance: Decimal | None = Field(
+        default=None, ge=0, max_digits=12, decimal_places=2
+    )
+    opening_date: date | None = None
 
     @field_validator("name")
     @classmethod
@@ -68,9 +74,14 @@ class CustomerCreate(BaseModel):
             raise ValueError("Customer name cannot be blank")
         return value
 
+class OpeningBalanceUpdate(BaseModel):
+    amount: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
+    opening_date: date | None = None
+
 class CustomerOut(CustomerCreate):
     model_config = ConfigDict(from_attributes=True)
     id: int
+    opening_balance: Decimal = Decimal("0.00")
     total_billed: Decimal = Decimal("0.00")
     total_paid: Decimal = Decimal("0.00")
     outstanding_balance: Decimal = Decimal("0.00")
@@ -100,6 +111,11 @@ class InventoryTransactionCreate(BaseModel):
     unit_cost: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     note: str | None = Field(default=None, max_length=500)
 
+class StocktakeCreate(BaseModel):
+    sku_id: int
+    counted_packs: int = Field(ge=0)
+    note: str | None = Field(default=None, max_length=500)
+
 class InventoryTransactionOut(BaseModel):
     id: int
     sku_id: int
@@ -116,6 +132,12 @@ class InventoryTransactionOut(BaseModel):
     reference_id: int | None
     note: str | None
     created_at: datetime
+
+class StocktakeResultOut(BaseModel):
+    previous_packs: int
+    counted_packs: int
+    delta_packs: int
+    transaction: InventoryTransactionOut | None = None
 
 class SaleItemCreate(BaseModel):
     sku_id: int
@@ -232,7 +254,7 @@ class PaymentOut(BaseModel):
     allocations: list[PaymentAllocationOut]
 
 class CustomerStatementEntry(BaseModel):
-    entry_type: Literal["bill", "payment", "refund", "cancelled_bill"]
+    entry_type: Literal["bill", "payment", "refund", "cancelled_bill", "opening_balance"]
     date: datetime
     reference: str
     description: str

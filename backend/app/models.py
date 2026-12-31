@@ -67,6 +67,13 @@ class Sale(Base):
     bill_number: Mapped[str | None] = mapped_column(String(40), index=True)
     channel: Mapped[str] = mapped_column(String(20), default="in_store")  # in_store / website
     status: Mapped[str] = mapped_column(String(20), default="confirmed")
+    # True for the synthetic, item-less "opening balance brought forward"
+    # receivable created when a customer is entered with pre-existing udhaar.
+    # It participates in balances/FIFO/statements but is hidden from bills,
+    # sales reports and returns/cancellation flows.
+    is_opening: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     external_order_id: Mapped[str | None] = mapped_column(String(100), index=True)
     subtotal_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), server_default=text("0"), nullable=False)
     discount_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), server_default=text("0"), nullable=False)

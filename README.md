@@ -22,15 +22,32 @@ A multi-business-ready starter for a rice trading operations system.
 
 ## Important implementation notes
 1. This is a development scaffold, not a production-ready accounting or inventory system.
-2. Authentication/authorization, supplier purchase bills/payables, audit logging, opening
-   customer balances, and idempotent website-order ingestion are the main remaining gaps.
-   (Payment allocation, stock reservation/locking and the core billing flows are implemented
-   and covered by tests.)
+2. Authentication/authorization, supplier purchase bills/payables, audit logging, and
+   idempotent website-order ingestion are the main remaining gaps. (Payment allocation,
+   stock reservation/locking, opening customer balances, stocktake adjustments, automated
+   backups and the core billing flows are implemented and covered by tests.)
 3. Website integration is deliberately not hardcoded. Inspect the existing website/admin system first.
 4. All stock quantities are represented as integer sellable packs per SKU; pack size in kg is stored
    on the SKU. The inventory ledger records signed pack quantities. Total kg is derived from pack size.
-5. Core money/stock paths have tests, but do not run live transactions until authentication,
-   backups and the remaining production-hardening items are in place.
+5. Core money/stock paths have tests and automated backups are included, but add authentication
+   and the remaining production-hardening items before exposing the system beyond the shop PC.
+
+## Go-live data setup
+
+Before real billing, enter the shop's starting position once:
+
+- **Opening stock:** Inventory & Prices → "Stock-In & Adjustments" with type
+  *Opening Stock (+)* for each SKU, or use **Stocktake / Physical Count** to type the
+  counted number of packs and let the system post the gain/loss adjustment. Every count
+  writes an auditable `stocktake` ledger row (`reference_type = stocktake`).
+- **Opening customer credit (old udhaar):** when adding a customer, fill *Opening credit
+  due*; or use **Set/Edit Opening** in the Customers table. The amount is stored as a
+  special item-less opening-balance bill (`sales.is_opening = true`, bill `OPEN-<id>`).
+  It appears as the first line of the khata statement, is included in the outstanding
+  total, and is allocated first by FIFO payments. It is hidden from the bills list and
+  sales reports, and cannot be edited after a payment is allocated against it.
+- **Backups:** run `./scripts/backup-db.ps1` (or install the daily task) and copy dumps
+  offsite — see [Backups & restore](#backups--restore).
 
 ## Run locally
 1. Install Docker Desktop.

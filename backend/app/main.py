@@ -10,8 +10,10 @@ from .database import Base, engine, get_db
 from .models import Business, Product, ProductSKU, Customer, Supplier
 from .schemas import (
     ProductCreate, ProductOut, SKUCreate, SKUPriceUpdate, SKUOut,
-    CustomerCreate, CustomerOut, CustomerStatementOut, SupplierCreate, SupplierOut,
+    CustomerCreate, CustomerOut, CustomerStatementOut, OpeningBalanceUpdate,
+    SupplierCreate, SupplierOut,
     InventoryTransactionCreate, InventoryTransactionOut,
+    StocktakeCreate, StocktakeResultOut,
     SaleCreate, SaleCancelRequest, SaleReturnRequest, SaleOut, PaymentCreate, PaymentOut,
     DailySummaryOut,
 )
@@ -30,11 +32,13 @@ from .services import (
     list_sales,
     record_customer_payment,
     record_inventory_transaction,
+    record_stocktake,
     return_sale_items,
     serialize_sku,
+    upsert_customer_opening_balance,
 )
 
-app = FastAPI(title="Hariharan Traders API", version="0.3.0")
+app = FastAPI(title="Hariharan Traders API", version="0.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -152,15 +156,41 @@ def update_sku_prices(
 @app.post("/businesses/{business_id}/customers", response_model=CustomerOut)
 def create_customer(business_id: int, payload: CustomerCreate, db: Session = Depends(get_db)):
     get_business_or_404(db, business_id)
-    customer = Customer(business_id=business_id, **payload.model_dump())
+    # opening_balance / opening_date are not Customer columns; the opening
+    # balance is posted as a synthetic opening-balance sale via the service.
+    customer_data = payload.model_dump(exclude={"opening_balance", "opening_date"})
+    customer = Customer(business_id=business_id, **customer_data)
     db.add(customer)
     db.commit()
     db.refresh(customer)
+    if payload.opening_balance is not None and payload.opening_balance > 0:
+        return upsert_customer_opening_balance(
+            db,
+            business_id,
+            customer.id,
+            payload.opening_balance,
+            payload.opening_date,
+        )
     return CustomerOut(
         id=customer.id,
         name=customer.name,
         phone=customer.phone,
         customer_type=customer.customer_type,
+    )
+
+@app.put(
+    "/businesses/{business_id}/customers/{customer_id}/opening-balance",
+    response_model=CustomerOut,
+)
+def update_customer_opening_balance(
+    business_id: int,
+    customer_id: int,
+    payload: OpeningBalanceUpdate,
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return upsert_customer_opening_balance(
+        db, business_id, customer_id, payload.amount, payload.opening_date
     )
 
 @app.get("/businesses/{business_id}/customers", response_model=list[CustomerOut])
@@ -204,6 +234,13 @@ def create_inventory_tx(
 ):
     get_business_or_404(db, business_id)
     return record_inventory_transaction(db, business_id, payload)
+
+@app.post("/businesses/{business_id}/inventory/stocktake", response_model=StocktakeResultOut)
+def create_stocktake(
+    business_id: int, payload: StocktakeCreate, db: Session = Depends(get_db)
+):
+    get_business_or_404(db, business_id)
+    return record_stocktake(db, business_id, payload)
 
 @app.get("/businesses/{business_id}/inventory/transactions", response_model=list[InventoryTransactionOut])
 def get_inventory_txs(
