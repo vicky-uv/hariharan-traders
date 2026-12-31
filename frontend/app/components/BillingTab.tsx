@@ -472,7 +472,7 @@ export function BillingTab({
                   const outOfStock = sku ? qty > sku.stock_packs : false;
                   return (
                     <tr key={line.key}>
-                      <td style={{ ...tdStyle, minWidth: 260 }}>
+                      <td style={{ ...tdStyle, minWidth: 300 }}>
                         <SkuPicker
                           skus={skus}
                           selectedSkuId={line.skuId}
