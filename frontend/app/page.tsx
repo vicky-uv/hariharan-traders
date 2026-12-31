@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   API,
+  BusinessProfile,
   Customer,
   InventoryTransaction,
   Payment,
@@ -20,13 +21,15 @@ import { InventoryTab } from "./components/InventoryTab";
 import { CustomersCreditTab } from "./components/CustomersCreditTab";
 import { CatalogTab } from "./components/CatalogTab";
 import { DailySummaryTab } from "./components/DailySummaryTab";
+import { SettingsTab } from "./components/SettingsTab";
 
-type TabId = "billing" | "inventory" | "customers" | "summary" | "catalog";
+type TabId = "billing" | "inventory" | "customers" | "summary" | "catalog" | "settings";
 
 export default function Home() {
   const [businessId, setBusinessId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("billing");
 
+  const [business, setBusiness] = useState<BusinessProfile | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [skus, setSkus] = useState<SKU[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -46,8 +49,9 @@ export default function Home() {
     // Reference data sets are small and returned in full. The three history
     // lists are paged through completely so the UI never silently truncates
     // at the API's default/maximum page size.
-    const [prodData, skuData, custData, supData, txData, saleData, payData] =
+    const [profileData, prodData, skuData, custData, supData, txData, saleData, payData] =
       await Promise.all([
+        fetchJson<BusinessProfile>(`${API}/businesses/${id}`),
         fetchJson<Product[]>(`${API}/businesses/${id}/products`),
         fetchJson<SKU[]>(`${API}/businesses/${id}/skus`),
         fetchJson<Customer[]>(`${API}/businesses/${id}/customers`),
@@ -59,6 +63,7 @@ export default function Home() {
         fetchAllPages<Payment>(`${API}/businesses/${id}/payments`),
       ]);
 
+    setBusiness(profileData);
     setProducts(prodData);
     setSkus(skuData);
     setCustomers(custData);
@@ -131,6 +136,7 @@ export default function Home() {
     { id: "customers", label: "Customers & Credit" },
     { id: "summary", label: "Sales Summary" },
     { id: "catalog", label: "Product Catalog" },
+    { id: "settings", label: "Settings" },
   ];
 
   return (
@@ -140,8 +146,9 @@ export default function Home() {
           <p style={{ color: "#667085", margin: "0 0 6px", fontSize: 12, fontWeight: 700, letterSpacing: 1 }}>
             STORE OPERATIONS & BILLING
           </p>
-          <h1 style={{ margin: 0, fontSize: 30 }}>Hariharan Traders</h1>
+          <h1 style={{ margin: 0, fontSize: 30 }}>{business?.name ?? "Hariharan Traders"}</h1>
           <p style={{ color: "#667085", margin: "6px 0 0", fontSize: 14 }}>
+            {business?.phone ? `${business.phone} · ` : ""}
             Sales, Retail/Wholesale Pricing, Credit Ledger & Pack Inventory
           </p>
         </div>
@@ -236,6 +243,7 @@ export default function Home() {
           {activeTab === "billing" && (
             <BillingTab
               businessId={businessId}
+              business={business}
               skus={skus}
               customers={customers}
               sales={sales}
@@ -258,6 +266,7 @@ export default function Home() {
           {activeTab === "customers" && (
             <CustomersCreditTab
               businessId={businessId}
+              business={business}
               customers={customers}
               sales={sales}
               payments={payments}
@@ -280,6 +289,14 @@ export default function Home() {
               skus={skus}
               loading={loading}
               onRefresh={handleRefresh}
+              onNotice={setMessage}
+              onError={setError}
+            />
+          )}
+          {activeTab === "settings" && business && (
+            <SettingsTab
+              business={business}
+              onSaved={setBusiness}
               onNotice={setMessage}
               onError={setError}
             />

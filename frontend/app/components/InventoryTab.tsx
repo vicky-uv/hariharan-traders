@@ -73,6 +73,7 @@ export function InventoryTab({
   const [editRetail, setEditRetail] = useState("");
   const [editWholesale, setEditWholesale] = useState("");
   const [editCost, setEditCost] = useState("");
+  const [editReorder, setEditReorder] = useState("5");
   const [savingPrices, setSavingPrices] = useState(false);
 
   const [stocktakeSkuId, setStocktakeSkuId] = useState("");
@@ -201,6 +202,7 @@ export function InventoryTab({
     setEditRetail(sku.selling_price ?? "");
     setEditWholesale(sku.wholesale_price ?? "");
     setEditCost(sku.purchase_cost ?? "");
+    setEditReorder(String(sku.reorder_level_packs ?? 5));
   }
 
   async function saveSkuPrices(targetSkuId: number) {
@@ -215,6 +217,7 @@ export function InventoryTab({
           selling_price: editRetail === "" ? null : editRetail,
           wholesale_price: editWholesale === "" ? null : editWholesale,
           purchase_cost: editCost === "" ? null : editCost,
+          reorder_level_packs: Math.max(0, Math.trunc(Number(editReorder) || 0)),
         }),
       });
       if (!response.ok) throw new Error(await readError(response));
@@ -447,13 +450,14 @@ export function InventoryTab({
                 <th style={thStyle}>Retail Price</th>
                 <th style={thStyle}>Wholesale Price</th>
                 <th style={thStyle}>Purchase Cost</th>
+                <th style={thStyle}>Reorder At</th>
                 <th style={thStyle}>Action</th>
               </tr>
             </thead>
             <tbody>
               {skus.map((sku) => {
                 const isEditing = editingSkuId === sku.id;
-                const lowStock = sku.stock_packs <= 5;
+                const lowStock = sku.stock_packs <= sku.reorder_level_packs;
                 return (
                   <tr key={sku.id}>
                     <td style={tdStyle}>
@@ -495,6 +499,23 @@ export function InventoryTab({
                         <input type="number" min="0" step="0.01" value={editCost} onChange={(e) => setEditCost(e.target.value)} style={{ ...inputStyle, width: 100, padding: "6px 8px" }} />
                       ) : (
                         formatMoney(sku.purchase_cost)
+                      )}
+                    </td>
+                    <td style={tdStyle}>
+                      {isEditing ? (
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          aria-label="Reorder level in packs"
+                          value={editReorder}
+                          onChange={(e) => setEditReorder(e.target.value)}
+                          style={{ ...inputStyle, width: 78, padding: "6px 8px" }}
+                        />
+                      ) : (
+                        <span style={{ fontWeight: 600, color: lowStock ? "#b54708" : "#475467" }}>
+                          {sku.reorder_level_packs} packs
+                        </span>
                       )}
                     </td>
                     <td style={tdStyle}>

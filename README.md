@@ -46,6 +46,17 @@ Before real billing, enter the shop's starting position once:
   It appears as the first line of the khata statement, is included in the outstanding
   total, and is allocated first by FIFO payments. It is hidden from the bills list and
   sales reports, and cannot be edited after a payment is allocated against it.
+- **Business profile & invoice:** open **Settings** to set the shop name, address, phone,
+  GSTIN, UPI ID and invoice footer. These appear on bills and khata statements; an unpaid
+  bill automatically shows a scannable **UPI QR** (generated client-side). The same profile
+  makes a future white-label / second-vendor deployment a settings change, not a code change.
+- **Reorder levels:** Inventory → Edit prices lets you set a per-SKU **Reorder At** pack
+  threshold; the dashboard low-stock list and the amber stock badge use it instead of a
+  fixed number.
+- **Customer hygiene:** Customers → **Edit** corrects name/phone/type; the same dialog has
+  **Merge duplicate**, which moves a duplicate customer's bills, payments and opening
+  balance onto the correct record and hides the duplicate (the source is deactivated, not
+  hard-deleted).
 - **Backups:** run `./scripts/backup-db.ps1` (or install the daily task) and copy dumps
   offsite — see [Backups & restore](#backups--restore).
 

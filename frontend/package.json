@@ -1,17 +1,19 @@
 {
   "name": "hariharan-traders-frontend",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "scripts": {"dev": "next dev"},
   "dependencies": {
     "next": "15.3.2",
+    "qrcode": "^1.5.4",
     "react": "19.1.0",
     "react-dom": "19.1.0"
   },
   "devDependencies": {
-    "typescript": "5.8.3",
     "@types/node": "22.15.18",
+    "@types/qrcode": "^1.5.5",
     "@types/react": "19.1.4",
-    "@types/react-dom": "19.1.5"
+    "@types/react-dom": "19.1.5",
+    "typescript": "5.8.3"
   }
 }

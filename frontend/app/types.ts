@@ -1,5 +1,15 @@
 export const API = process.env.NEXT_PUBLIC_API_URL || "/api-proxy";
 
+export type BusinessProfile = {
+  id: number;
+  name: string;
+  address: string | null;
+  phone: string | null;
+  gstin: string | null;
+  upi_id: string | null;
+  invoice_footer: string | null;
+};
+
 export type Product = {
   id: number;
   name: string;
@@ -19,6 +29,7 @@ export type SKU = {
   purchase_cost: string | null;
   stock_packs: number;
   stock_kg: string;
+  reorder_level_packs: number;
   is_active: boolean;
 };
 

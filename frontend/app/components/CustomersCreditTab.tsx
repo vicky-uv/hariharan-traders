@@ -4,6 +4,7 @@ import { FormEvent, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   API,
+  BusinessProfile,
   Customer,
   CustomerStatement,
   Payment,
@@ -32,6 +33,7 @@ const PAYMENTS_PAGE_SIZE = 25;
 
 type Props = {
   businessId: number;
+  business: BusinessProfile | null;
   customers: Customer[];
   sales: Sale[];
   payments: Payment[];
@@ -42,6 +44,7 @@ type Props = {
 
 export function CustomersCreditTab({
   businessId,
+  business,
   customers,
   sales,
   payments,
@@ -59,6 +62,14 @@ export function CustomersCreditTab({
   const [openingAmount, setOpeningAmount] = useState("");
   const [openingDate, setOpeningDate] = useState("");
   const [savingOpening, setSavingOpening] = useState(false);
+
+  const [customerEditor, setCustomerEditor] = useState<Customer | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editPhone, setEditPhone] = useState("");
+  const [editType, setEditType] = useState<"retail" | "wholesale">("retail");
+  const [savingCustomerEdit, setSavingCustomerEdit] = useState(false);
+  const [mergeTargetId, setMergeTargetId] = useState("");
+  const [merging, setMerging] = useState(false);
 
   const [payCustomerId, setPayCustomerId] = useState("");
   const [paySaleId, setPaySaleId] = useState("");
@@ -203,6 +214,78 @@ export function CustomersCreditTab({
     setPayCustomerId(String(customer.id));
     setPaySaleId("");
     setPayAmount(customer.outstanding_balance);
+  }
+
+  function openCustomerEditor(customer: Customer) {
+    setCustomerEditor(customer);
+    setEditName(customer.name);
+    setEditPhone(customer.phone ?? "");
+    setEditType(customer.customer_type);
+    setMergeTargetId("");
+    onError("");
+  }
+
+  async function saveCustomerEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!customerEditor) return;
+    onError("");
+    onNotice("");
+    setSavingCustomerEdit(true);
+    try {
+      const response = await fetch(
+        `${API}/businesses/${businessId}/customers/${customerEditor.id}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: editName.trim(),
+            phone: editPhone.trim() || null,
+            customer_type: editType,
+          }),
+        }
+      );
+      if (!response.ok) throw new Error(await readError(response));
+      await onRefresh();
+      setCustomerEditor(null);
+      onNotice("Customer details updated.");
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Could not update customer");
+    } finally {
+      setSavingCustomerEdit(false);
+    }
+  }
+
+  async function handleMerge() {
+    if (!customerEditor || !mergeTargetId) return;
+    const target = customers.find((c) => String(c.id) === mergeTargetId);
+    const confirmed = window.confirm(
+      `Merge "${customerEditor.name}" into "${target?.name ?? "the selected customer"}"?\n\n` +
+        "All of the first customer's bills, payments and opening balance will move to the " +
+        "second customer, and the first record will be hidden. This cannot be undone from the screen."
+    );
+    if (!confirmed) return;
+    onError("");
+    onNotice("");
+    setMerging(true);
+    try {
+      const response = await fetch(`${API}/businesses/${businessId}/customers/merge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_customer_id: customerEditor.id,
+          target_customer_id: Number(mergeTargetId),
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      const merged: Customer = await response.json();
+      await onRefresh();
+      setCustomerEditor(null);
+      onNotice(`Customers merged into "${merged.name}".`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Could not merge customers");
+    } finally {
+      setMerging(false);
+    }
   }
 
   function openOpeningEditor(customer: Customer) {
@@ -360,7 +443,14 @@ export function CustomersCreditTab({
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12, borderBottom: "1px solid #eaecf0", paddingBottom: 12, marginBottom: 14 }}>
                 <div>
                   <p style={{ margin: 0, fontSize: 12, fontWeight: 700, color: "#667085" }}>CUSTOMER KHATA STATEMENT</p>
-                  <h2 style={{ margin: "4px 0 2px", fontSize: 22 }}>Hariharan Traders</h2>
+                  <h2 style={{ margin: "4px 0 2px", fontSize: 22 }}>{business?.name || "Hariharan Traders"}</h2>
+                  {(business?.address || business?.phone || business?.gstin) && (
+                    <p style={{ margin: "0 0 2px", fontSize: 12, color: "#667085" }}>
+                      {[business.address, business.phone ? `Ph: ${business.phone}` : null, business.gstin ? `GSTIN: ${business.gstin}` : null]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  )}
                   <p style={{ margin: 0, fontSize: 14, color: "#18212f" }}>
                     <strong>{statement.customer.name}</strong> ({statement.customer.customer_type})
                     {statement.customer.phone ? ` · ${statement.customer.phone}` : ""}
@@ -512,6 +602,9 @@ export function CustomersCreditTab({
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           <button type="button" onClick={() => openStatement(c.id)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
                             Statement
+                          </button>
+                          <button type="button" onClick={() => openCustomerEditor(c)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
+                            Edit
                           </button>
                           <button type="button" onClick={() => openOpeningEditor(c)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
                             {Number(c.opening_balance) > 0 ? "Edit Opening" : "Set Opening"}
@@ -711,6 +804,141 @@ export function CustomersCreditTab({
                 </button>
               </div>
             </form>
+          </div>,
+          document.body
+        )}
+
+      {customerEditor &&
+        createPortal(
+          <div
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !savingCustomerEdit && !merging) setCustomerEditor(null);
+            }}
+            style={{
+              position: "fixed",
+              inset: 0,
+              background: "rgba(16,24,40,0.55)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 16,
+              zIndex: 1100,
+            }}
+          >
+            <div
+              style={{
+                width: "100%",
+                maxWidth: 460,
+                maxHeight: "90vh",
+                overflowY: "auto",
+                background: "white",
+                borderRadius: 14,
+                padding: 24,
+                boxShadow: "0 24px 60px rgba(16,24,40,0.30)",
+                boxSizing: "border-box",
+              }}
+            >
+              <h3 style={{ margin: "0 0 4px", fontSize: 18, color: "#101828" }}>
+                Edit customer
+              </h3>
+              <p style={{ margin: "0 0 16px", fontSize: 13, color: "#667085" }}>
+                Update contact details or merge a duplicate account.
+              </p>
+
+              <form onSubmit={saveCustomerEdit}>
+                <label style={{ display: "block", marginBottom: 12 }}>
+                  <span style={labelStyle}>Customer / store name</span>
+                  <input
+                    required
+                    maxLength={150}
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    style={inputStyle}
+                  />
+                </label>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 16 }}>
+                  <label style={{ display: "block" }}>
+                    <span style={labelStyle}>Phone</span>
+                    <input
+                      maxLength={25}
+                      value={editPhone}
+                      onChange={(e) => setEditPhone(e.target.value)}
+                      style={inputStyle}
+                    />
+                  </label>
+                  <label style={{ display: "block" }}>
+                    <span style={labelStyle}>Type</span>
+                    <select
+                      value={editType}
+                      onChange={(e) => setEditType(e.target.value as "retail" | "wholesale")}
+                      style={inputStyle}
+                    >
+                      <option value="retail">Retail</option>
+                      <option value="wholesale">Wholesale</option>
+                    </select>
+                  </label>
+                </div>
+                <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginBottom: 18 }}>
+                  <button
+                    type="button"
+                    onClick={() => setCustomerEditor(null)}
+                    disabled={savingCustomerEdit || merging}
+                    style={secondaryButtonStyle}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingCustomerEdit || merging}
+                    style={{ ...buttonStyle, opacity: savingCustomerEdit ? 0.6 : 1 }}
+                  >
+                    {savingCustomerEdit ? "Saving…" : "Save changes"}
+                  </button>
+                </div>
+              </form>
+
+              <div style={{ borderTop: "1px solid #eaecf0", paddingTop: 16 }}>
+                <h4 style={{ margin: "0 0 4px", fontSize: 14, color: "#b42318" }}>
+                  Merge duplicate
+                </h4>
+                <p style={{ margin: "0 0 10px", fontSize: 12.5, color: "#667085" }}>
+                  Move all bills, payments and opening balance from{" "}
+                  <strong>{customerEditor.name}</strong> into another customer, then hide
+                  this duplicate.
+                </p>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <select
+                    value={mergeTargetId}
+                    onChange={(e) => setMergeTargetId(e.target.value)}
+                    style={{ ...inputStyle, flex: "1 1 200px", marginBottom: 0 }}
+                    aria-label="Merge into customer"
+                  >
+                    <option value="">Select the correct customer…</option>
+                    {customers
+                      .filter((c) => c.id !== customerEditor.id)
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                          {c.phone ? ` · ${c.phone}` : ""}
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleMerge}
+                    disabled={!mergeTargetId || merging || savingCustomerEdit}
+                    style={{
+                      ...secondaryButtonStyle,
+                      color: "#b42318",
+                      borderColor: "#fda29b",
+                      opacity: !mergeTargetId || merging ? 0.6 : 1,
+                    }}
+                  >
+                    {merging ? "Merging…" : "Merge into selected"}
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>,
           document.body
         )}

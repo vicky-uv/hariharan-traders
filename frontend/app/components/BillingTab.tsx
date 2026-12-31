@@ -3,6 +3,7 @@
 import { FormEvent, useMemo, useState } from "react";
 import {
   API,
+  BusinessProfile,
   Customer,
   SKU,
   Sale,
@@ -25,6 +26,7 @@ import {
 import { CustomerPicker } from "./CustomerPicker";
 import { SkuPicker } from "./SkuPicker";
 import { Pagination, usePagination } from "./Pagination";
+import { UpiQr, buildUpiUri } from "./UpiQr";
 
 const BILLS_PAGE_SIZE = 25;
 
@@ -37,6 +39,7 @@ type DraftLine = {
 
 type Props = {
   businessId: number;
+  business: BusinessProfile | null;
   skus: SKU[];
   customers: Customer[];
   sales: Sale[];
@@ -55,6 +58,7 @@ function defaultPriceForSku(sku: SKU | undefined, customerType: "retail" | "whol
 
 export function BillingTab({
   businessId,
+  business,
   skus,
   customers,
   sales,
@@ -697,8 +701,22 @@ export function BillingTab({
               <p style={{ margin: 0, fontSize: 12, fontWeight: 700, color: activeBill.status === "cancelled" ? "#b42318" : "#667085" }}>
                 {activeBill.status === "cancelled" ? "CANCELLED BILL RECEIPT" : "SIMPLE BILL RECEIPT"}
               </p>
-              <h2 style={{ margin: "4px 0 2px", fontSize: 22 }}>Hariharan Traders</h2>
-              <p style={{ margin: 0, fontSize: 13, color: "#475467" }}>
+              <h2 style={{ margin: "4px 0 2px", fontSize: 22 }}>
+                {business?.name || "Hariharan Traders"}
+              </h2>
+              {business?.address && (
+                <p style={{ margin: 0, fontSize: 12.5, color: "#475467", maxWidth: 360 }}>
+                  {business.address}
+                </p>
+              )}
+              {(business?.phone || business?.gstin) && (
+                <p style={{ margin: "2px 0 0", fontSize: 12.5, color: "#475467" }}>
+                  {business.phone ? `Ph: ${business.phone}` : ""}
+                  {business.phone && business.gstin ? " · " : ""}
+                  {business.gstin ? `GSTIN: ${business.gstin}` : ""}
+                </p>
+              )}
+              <p style={{ margin: "2px 0 0", fontSize: 13, color: "#475467" }}>
                 Bill No: <strong>{activeBill.bill_number}</strong> · {formatDateTime(activeBill.created_at)}
               </p>
               <p style={{ margin: "4px 0 0", fontSize: 13, color: "#475467" }}>
@@ -757,8 +775,30 @@ export function BillingTab({
           </table>
 
           <div style={{ marginTop: 14, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-            <div style={{ fontSize: 13, color: "#667085" }}>
-              {activeBill.notes ? `Note: ${activeBill.notes}` : ""}
+            <div style={{ fontSize: 13, color: "#667085", minWidth: 220, flex: "1 1 220px" }}>
+              {activeBill.notes ? <div>Note: {activeBill.notes}</div> : null}
+              {business?.upi_id && Number(activeBill.balance_due) > 0 && (
+                <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 12 }}>
+                  <UpiQr
+                    size={108}
+                    value={buildUpiUri({
+                      upiId: business.upi_id,
+                      payeeName: business.name,
+                      amount: activeBill.balance_due,
+                      note: activeBill.bill_number,
+                    })}
+                  />
+                  <div style={{ fontSize: 12, color: "#475467", lineHeight: 1.5 }}>
+                    <strong style={{ display: "block", fontSize: 13, color: "#18212f" }}>
+                      Pay via UPI
+                    </strong>
+                    <span style={{ wordBreak: "break-all" }}>{business.upi_id}</span>
+                    <div style={{ marginTop: 4, fontWeight: 700, color: "#b42318" }}>
+                      Due {formatMoney(activeBill.balance_due)}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
             <div style={{ minWidth: 240, fontSize: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4, color: "#475467" }}>
@@ -797,6 +837,20 @@ export function BillingTab({
               </div>
             </div>
           </div>
+          {business?.invoice_footer && (
+            <p
+              style={{
+                textAlign: "center",
+                fontSize: 12,
+                color: "#667085",
+                margin: "14px 0 0",
+                borderTop: "1px dashed #d0d5dd",
+                paddingTop: 10,
+              }}
+            >
+              {business.invoice_footer}
+            </p>
+          )}
         </section>
       )}
 
