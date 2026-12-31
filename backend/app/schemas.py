@@ -3,6 +3,24 @@ from decimal import Decimal
 from typing import Literal
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
+class BusinessProfileOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    name: str
+    address: str | None = None
+    phone: str | None = None
+    gstin: str | None = None
+    upi_id: str | None = None
+    invoice_footer: str | None = None
+
+class BusinessProfileUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=150)
+    address: str | None = Field(default=None, max_length=300)
+    phone: str | None = Field(default=None, max_length=25)
+    gstin: str | None = Field(default=None, max_length=20)
+    upi_id: str | None = Field(default=None, max_length=100)
+    invoice_footer: str | None = Field(default=None, max_length=300)
+
 class ProductCreate(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     variety: str | None = Field(default=None, max_length=100)
@@ -28,6 +46,7 @@ class SKUCreate(BaseModel):
     selling_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     wholesale_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     purchase_cost: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    reorder_level_packs: int = Field(default=5, ge=0, le=1_000_000)
 
     @field_validator("sku")
     @classmethod
@@ -41,6 +60,7 @@ class SKUPriceUpdate(BaseModel):
     selling_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     wholesale_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     purchase_cost: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+    reorder_level_packs: int | None = Field(default=None, ge=0, le=1_000_000)
 
 class SKUOut(BaseModel):
     id: int
@@ -53,6 +73,7 @@ class SKUOut(BaseModel):
     purchase_cost: Decimal | None
     stock_packs: int = 0
     stock_kg: Decimal = Decimal("0.000")
+    reorder_level_packs: int = 5
     is_active: bool
 
 class CustomerCreate(BaseModel):
@@ -77,6 +98,24 @@ class CustomerCreate(BaseModel):
 class OpeningBalanceUpdate(BaseModel):
     amount: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
     opening_date: date | None = None
+
+class CustomerUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=150)
+    phone: str | None = Field(default=None, max_length=25)
+    customer_type: Literal["retail", "wholesale"] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def customer_name_not_blank(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("Customer name cannot be blank")
+        return value
+
+class CustomerMergeRequest(BaseModel):
+    source_customer_id: int
+    target_customer_id: int
 
 class CustomerOut(CustomerCreate):
     model_config = ConfigDict(from_attributes=True)

@@ -11,6 +11,13 @@ class Business(Base):
     __tablename__ = "businesses"
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     name: Mapped[str] = mapped_column(String(150), nullable=False)
+    # Optional invoice / contact profile shown on bills, statements and the
+    # app header. Nullable so existing businesses keep working until set.
+    address: Mapped[str | None] = mapped_column(String(300))
+    phone: Mapped[str | None] = mapped_column(String(25))
+    gstin: Mapped[str | None] = mapped_column(String(20))
+    upi_id: Mapped[str | None] = mapped_column(String(100))
+    invoice_footer: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 class Product(Base):
@@ -37,6 +44,11 @@ class ProductSKU(Base):
     selling_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     wholesale_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     purchase_cost: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    # Low-stock threshold in sellable packs; the dashboard flags the SKU when
+    # on-hand stock is at or below this (replaces the old hardcoded 5).
+    reorder_level_packs: Mapped[int] = mapped_column(
+        BigInteger, default=5, server_default=text("5"), nullable=False
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     product: Mapped[Product] = relationship(back_populates="skus")
 

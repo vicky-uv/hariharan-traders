@@ -47,6 +47,27 @@ def get_business_or_404(db: Session, business_id: int) -> Business:
     return business
 
 
+def _blank_to_none(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return value
+
+
+def update_business_profile(
+    db: Session, business_id: int, payload
+) -> Business:
+    business = get_business_or_404(db, business_id)
+    changes = payload.model_dump(exclude_unset=True)
+    for field, value in changes.items():
+        setattr(business, field, _blank_to_none(value))
+    db.commit()
+    db.refresh(business)
+    return business
+
+
 def get_sku_stock_map(db: Session, business_id: int, sku_ids: list[int] | None = None) -> dict[int, int]:
     stmt = (
         select(
@@ -76,6 +97,7 @@ def serialize_sku(sku: ProductSKU, product_name: str, stock_packs: int) -> SKUOu
         purchase_cost=sku.purchase_cost,
         stock_packs=stock_packs,
         stock_kg=stock_kg,
+        reorder_level_packs=int(sku.reorder_level_packs or 0),
         is_active=sku.is_active,
     )
 
@@ -250,6 +272,74 @@ def upsert_customer_opening_balance(
 
     refreshed = list_customers_with_balances(db, business_id)
     return next(row for row in refreshed if row.id == customer.id)
+
+
+def update_customer(
+    db: Session, business_id: int, customer_id: int, payload
+) -> CustomerOut:
+    customer = db.scalar(
+        select(Customer).where(
+            Customer.id == customer_id,
+            Customer.business_id == business_id,
+            Customer.is_active.is_(True),
+        )
+    )
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found for this business")
+
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(customer, field, _blank_to_none(value))
+    db.commit()
+
+    refreshed = list_customers_with_balances(db, business_id)
+    return next(row for row in refreshed if row.id == customer_id)
+
+
+def merge_customers(
+    db: Session, business_id: int, source_id: int, target_id: int
+) -> CustomerOut:
+    """Merge a duplicate customer into another.
+
+    Every sale and payment of the source is reassigned to the target; the
+    source is then deactivated (not hard-deleted) so the operation is
+    reversible at the database level. Balances are derived, so no totals need
+    recomputing.
+    """
+    if source_id == target_id:
+        raise HTTPException(
+            status_code=400, detail="Choose two different customers to merge"
+        )
+
+    source = db.scalar(
+        select(Customer)
+        .where(Customer.id == source_id, Customer.business_id == business_id)
+        .with_for_update()
+    )
+    target = db.scalar(
+        select(Customer)
+        .where(Customer.id == target_id, Customer.business_id == business_id)
+        .with_for_update()
+    )
+    if not source or not target:
+        raise HTTPException(status_code=404, detail="One or both customers were not found")
+
+    for sale in db.scalars(
+        select(Sale).where(Sale.business_id == business_id, Sale.customer_id == source_id)
+    ).all():
+        sale.customer_id = target_id
+
+    for payment in db.scalars(
+        select(Payment).where(
+            Payment.business_id == business_id, Payment.customer_id == source_id
+        )
+    ).all():
+        payment.customer_id = target_id
+
+    source.is_active = False
+    db.commit()
+
+    refreshed = list_customers_with_balances(db, business_id)
+    return next(row for row in refreshed if row.id == target_id)
 
 
 def record_inventory_transaction(
@@ -1080,7 +1170,7 @@ def get_period_summary(
     low_stock_skus = [
         serialize_sku(sku, pname, stock_map.get(sku.id, 0))
         for sku, pname in sku_rows
-        if stock_map.get(sku.id, 0) <= 5
+        if stock_map.get(sku.id, 0) <= int(sku.reorder_level_packs or 0)
     ]
 
     return DailySummaryOut(

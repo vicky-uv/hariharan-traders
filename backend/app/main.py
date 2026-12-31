@@ -9,8 +9,10 @@ from sqlalchemy.exc import IntegrityError
 from .database import Base, engine, get_db
 from .models import Business, Product, ProductSKU, Customer, Supplier
 from .schemas import (
+    BusinessProfileOut, BusinessProfileUpdate,
     ProductCreate, ProductOut, SKUCreate, SKUPriceUpdate, SKUOut,
     CustomerCreate, CustomerOut, CustomerStatementOut, OpeningBalanceUpdate,
+    CustomerUpdate, CustomerMergeRequest,
     SupplierCreate, SupplierOut,
     InventoryTransactionCreate, InventoryTransactionOut,
     StocktakeCreate, StocktakeResultOut,
@@ -30,11 +32,14 @@ from .services import (
     list_inventory_transactions,
     list_payments,
     list_sales,
+    merge_customers,
     record_customer_payment,
     record_inventory_transaction,
     record_stocktake,
     return_sale_items,
     serialize_sku,
+    update_business_profile,
+    update_customer,
     upsert_customer_opening_balance,
 )
 
@@ -61,7 +66,11 @@ def health():
 
 @app.post("/businesses/seed-demo")
 def seed_demo(db: Session = Depends(get_db)):
+    # Single-shop deployment: if a business already exists (even after the
+    # owner renames it in Settings), keep using it instead of creating a dup.
     existing = db.scalar(select(Business).where(Business.name == "Hariharan Traders"))
+    if existing is None:
+        existing = db.scalar(select(Business).order_by(Business.id.asc()))
     if existing:
         return {"business_id": existing.id, "message": "Business already exists"}
     business = Business(name="Hariharan Traders")
@@ -69,6 +78,17 @@ def seed_demo(db: Session = Depends(get_db)):
     db.commit()
     db.refresh(business)
     return {"business_id": business.id, "message": "Demo business created"}
+
+@app.get("/businesses/{business_id}", response_model=BusinessProfileOut)
+def get_business_profile(business_id: int, db: Session = Depends(get_db)):
+    return get_business_or_404(db, business_id)
+
+@app.put("/businesses/{business_id}", response_model=BusinessProfileOut)
+def update_business_profile_endpoint(
+    business_id: int, payload: BusinessProfileUpdate, db: Session = Depends(get_db)
+):
+    get_business_or_404(db, business_id)
+    return update_business_profile(db, business_id, payload)
 
 @app.post("/businesses/{business_id}/products", response_model=ProductOut)
 def create_product(business_id: int, payload: ProductCreate, db: Session = Depends(get_db)):
@@ -202,6 +222,27 @@ def list_customers(
 ):
     get_business_or_404(db, business_id)
     return list_customers_with_balances(db, business_id, search=search, limit=limit)
+
+@app.patch("/businesses/{business_id}/customers/{customer_id}", response_model=CustomerOut)
+def update_customer_endpoint(
+    business_id: int,
+    customer_id: int,
+    payload: CustomerUpdate,
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return update_customer(db, business_id, customer_id, payload)
+
+@app.post("/businesses/{business_id}/customers/merge", response_model=CustomerOut)
+def merge_customers_endpoint(
+    business_id: int,
+    payload: CustomerMergeRequest,
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return merge_customers(
+        db, business_id, payload.source_customer_id, payload.target_customer_id
+    )
 
 @app.get("/businesses/{business_id}/customers/{customer_id}/statement", response_model=CustomerStatementOut)
 def get_customer_statement_endpoint(
