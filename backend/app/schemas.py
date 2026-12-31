@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
 class BusinessProfileOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -73,6 +73,7 @@ class SKUOut(BaseModel):
     purchase_cost: Decimal | None
     stock_packs: int = 0
     stock_kg: Decimal = Decimal("0.000")
+    loose_stock_kg: Decimal = Decimal("0.000")
     reorder_level_packs: int = 5
     is_active: bool
 
@@ -150,10 +151,21 @@ class InventoryTransactionCreate(BaseModel):
     unit_cost: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     note: str | None = Field(default=None, max_length=500)
 
+class OpenBagRequest(BaseModel):
+    packs: int = Field(default=1, ge=1, le=100000)
+    note: str | None = Field(default=None, max_length=500)
+
 class StocktakeCreate(BaseModel):
     sku_id: int
-    counted_packs: int = Field(ge=0)
+    counted_packs: int | None = Field(default=None, ge=0)
+    counted_loose_kg: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=3)
     note: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _at_least_one_count(self):
+        if self.counted_packs is None and self.counted_loose_kg is None:
+            raise ValueError("Provide counted_packs and/or counted_loose_kg")
+        return self
 
 class InventoryTransactionOut(BaseModel):
     id: int
@@ -165,6 +177,7 @@ class InventoryTransactionOut(BaseModel):
     supplier_name: str | None
     transaction_type: str
     quantity_change_packs: int
+    quantity_change_kg: Decimal = Decimal("0.000")
     weight_change_kg: Decimal
     unit_cost: Decimal | None
     reference_type: str | None
@@ -176,12 +189,23 @@ class StocktakeResultOut(BaseModel):
     previous_packs: int
     counted_packs: int
     delta_packs: int
+    previous_loose_kg: Decimal = Decimal("0.000")
+    counted_loose_kg: Decimal = Decimal("0.000")
+    delta_loose_kg: Decimal = Decimal("0.000")
     transaction: InventoryTransactionOut | None = None
+    kg_transaction: InventoryTransactionOut | None = None
 
 class SaleItemCreate(BaseModel):
     sku_id: int
-    quantity_packs: int = Field(gt=0)
+    quantity_packs: int | None = Field(default=None, gt=0)
+    quantity_kg: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=3)
     unit_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
+
+    @model_validator(mode="after")
+    def _exactly_one_quantity_unit(self):
+        if (self.quantity_packs is None) == (self.quantity_kg is None):
+            raise ValueError("Provide exactly one of quantity_packs (bags) or quantity_kg (loose weight)")
+        return self
 
 class SaleCreate(BaseModel):
     customer_id: int | None = None
@@ -206,6 +230,9 @@ class SaleItemOut(BaseModel):
     quantity_packs: int
     returned_packs: int
     net_packs: int
+    quantity_kg: Decimal | None = None
+    returned_kg: Decimal = Decimal("0.000")
+    net_kg: Decimal | None = None
     total_kg: Decimal
     unit_price: Decimal
     line_total: Decimal
@@ -236,7 +263,14 @@ class SaleOut(BaseModel):
 
 class SaleReturnItemCreate(BaseModel):
     sale_item_id: int
-    quantity_packs: int = Field(gt=0)
+    quantity_packs: int | None = Field(default=None, gt=0)
+    quantity_kg: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=3)
+
+    @model_validator(mode="after")
+    def _exactly_one_return_unit(self):
+        if (self.quantity_packs is None) == (self.quantity_kg is None):
+            raise ValueError("Provide exactly one of quantity_packs or quantity_kg to return")
+        return self
 
 class SaleReturnRequest(BaseModel):
     items: list[SaleReturnItemCreate] = Field(min_length=1)

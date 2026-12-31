@@ -15,6 +15,7 @@ from .schemas import (
     CustomerUpdate, CustomerMergeRequest,
     SupplierCreate, SupplierOut,
     InventoryTransactionCreate, InventoryTransactionOut,
+    OpenBagRequest,
     StocktakeCreate, StocktakeResultOut,
     SaleCreate, SaleCancelRequest, SaleReturnRequest, SaleOut, PaymentCreate, PaymentOut,
     DailySummaryOut,
@@ -28,11 +29,13 @@ from .services import (
     get_period_summary,
     get_sale,
     get_sku_stock_map,
+    get_sku_stock_maps,
     list_customers_with_balances,
     list_inventory_transactions,
     list_payments,
     list_sales,
     merge_customers,
+    open_bag,
     record_customer_payment,
     record_inventory_transaction,
     record_stocktake,
@@ -141,9 +144,9 @@ def list_skus(business_id: int, db: Session = Depends(get_db)):
         )
         .order_by(Product.name, ProductSKU.pack_size_kg)
     ).all()
-    stock_map = get_sku_stock_map(db, business_id, [sku.id for sku, _ in rows])
+    stock_map, loose_map = get_sku_stock_maps(db, business_id, [sku.id for sku, _ in rows])
     return [
-        serialize_sku(sku, product_name, stock_map.get(sku.id, 0))
+        serialize_sku(sku, product_name, stock_map.get(sku.id, 0), loose_map.get(sku.id, 0))
         for sku, product_name in rows
     ]
 
@@ -170,8 +173,8 @@ def update_sku_prices(
         setattr(sku, field, value)
     db.commit()
     db.refresh(sku)
-    stock_packs = get_sku_stock_map(db, business_id, [sku.id]).get(sku.id, 0)
-    return serialize_sku(sku, product_name, stock_packs)
+    stock_packs, loose_map = get_sku_stock_maps(db, business_id, [sku.id])
+    return serialize_sku(sku, product_name, stock_packs.get(sku.id, 0), loose_map.get(sku.id, 0))
 
 @app.post("/businesses/{business_id}/customers", response_model=CustomerOut)
 def create_customer(business_id: int, payload: CustomerCreate, db: Session = Depends(get_db)):
@@ -282,6 +285,19 @@ def create_stocktake(
 ):
     get_business_or_404(db, business_id)
     return record_stocktake(db, business_id, payload)
+
+@app.post(
+    "/businesses/{business_id}/skus/{sku_id}/open-bag",
+    response_model=InventoryTransactionOut,
+)
+def open_bag_endpoint(
+    business_id: int,
+    sku_id: int,
+    payload: OpenBagRequest,
+    db: Session = Depends(get_db),
+):
+    get_business_or_404(db, business_id)
+    return open_bag(db, business_id, sku_id, payload.packs, payload.note)
 
 @app.get("/businesses/{business_id}/inventory/transactions", response_model=list[InventoryTransactionOut])
 def get_inventory_txs(

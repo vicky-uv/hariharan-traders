@@ -103,8 +103,12 @@ class SaleItem(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     sale_id: Mapped[int] = mapped_column(ForeignKey("sales.id"), nullable=False, index=True)
     sku_id: Mapped[int] = mapped_column(ForeignKey("product_skus.id"), nullable=False)
+    # Bag lines use quantity_packs (>0) with quantity_kg NULL. Loose-bin lines
+    # use quantity_kg (>0, sold by weight) with quantity_packs = 0.
     quantity_packs: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    quantity_kg: Mapped[Decimal | None] = mapped_column(Numeric(10, 3))
     returned_packs: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"), nullable=False)
+    returned_kg: Mapped[Decimal] = mapped_column(Numeric(10, 3), default=Decimal("0"), server_default=text("0"), nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     line_total: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     sale: Mapped[Sale] = relationship(back_populates="items")
@@ -117,6 +121,11 @@ class InventoryTransaction(Base):
     supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id"), index=True)
     transaction_type: Mapped[str] = mapped_column(String(30), nullable=False)
     quantity_change_packs: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Signed loose-bin kg movement. Zero for bag-only movements; an open-bag
+    # conversion row carries BOTH packs=-n and kg=+n*pack_size (net kg zero).
+    quantity_change_kg: Mapped[Decimal] = mapped_column(
+        Numeric(12, 3), default=Decimal("0"), server_default=text("0"), nullable=False
+    )
     unit_cost: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     reference_type: Mapped[str | None] = mapped_column(String(30))
     reference_id: Mapped[int | None] = mapped_column(BigInteger)

@@ -68,24 +68,47 @@ def update_business_profile(
     return business
 
 
-def get_sku_stock_map(db: Session, business_id: int, sku_ids: list[int] | None = None) -> dict[int, int]:
+def get_sku_stock_maps(
+    db: Session, business_id: int, sku_ids: list[int] | None = None
+) -> tuple[dict[int, int], dict[int, Decimal]]:
+    """Return (sealed-pack stock, loose-bin kg stock) per SKU from the ledger."""
+    if sku_ids is not None and not sku_ids:
+        return {}, {}
     stmt = (
         select(
             InventoryTransaction.sku_id,
             func.coalesce(func.sum(InventoryTransaction.quantity_change_packs), 0),
+            func.coalesce(func.sum(InventoryTransaction.quantity_change_kg), 0),
         )
         .where(InventoryTransaction.business_id == business_id)
         .group_by(InventoryTransaction.sku_id)
     )
     if sku_ids is not None:
-        if not sku_ids:
-            return {}
         stmt = stmt.where(InventoryTransaction.sku_id.in_(sku_ids))
-    return {sku_id: int(total) for sku_id, total in db.execute(stmt).all()}
+    packs_map: dict[int, int] = {}
+    kg_map: dict[int, Decimal] = {}
+    for sku_id, total_packs, total_kg in db.execute(stmt).all():
+        packs_map[sku_id] = int(total_packs)
+        kg_map[sku_id] = Decimal(total_kg or 0).quantize(Decimal("0.001"))
+    return packs_map, kg_map
 
 
-def serialize_sku(sku: ProductSKU, product_name: str, stock_packs: int) -> SKUOut:
-    stock_kg = (Decimal(stock_packs) * sku.pack_size_kg).quantize(Decimal("0.001"))
+def get_sku_stock_map(db: Session, business_id: int, sku_ids: list[int] | None = None) -> dict[int, int]:
+    return get_sku_stock_maps(db, business_id, sku_ids)[0]
+
+
+def get_sku_loose_kg_map(db: Session, business_id: int, sku_ids: list[int] | None = None) -> dict[int, Decimal]:
+    return get_sku_stock_maps(db, business_id, sku_ids)[1]
+
+
+def serialize_sku(
+    sku: ProductSKU,
+    product_name: str,
+    stock_packs: int,
+    loose_kg: Decimal = Decimal("0.000"),
+) -> SKUOut:
+    loose = Decimal(loose_kg or 0).quantize(Decimal("0.001"))
+    stock_kg = (Decimal(stock_packs) * sku.pack_size_kg + loose).quantize(Decimal("0.001"))
     return SKUOut(
         id=sku.id,
         product_id=sku.product_id,
@@ -97,6 +120,7 @@ def serialize_sku(sku: ProductSKU, product_name: str, stock_packs: int) -> SKUOu
         purchase_cost=sku.purchase_cost,
         stock_packs=stock_packs,
         stock_kg=stock_kg,
+        loose_stock_kg=loose,
         reorder_level_packs=int(sku.reorder_level_packs or 0),
         is_active=sku.is_active,
     )
@@ -401,7 +425,10 @@ def record_inventory_transaction(
     db.commit()
     db.refresh(tx)
 
-    weight_change = (Decimal(tx.quantity_change_packs) * sku.pack_size_kg).quantize(Decimal("0.001"))
+    weight_change = (
+        Decimal(tx.quantity_change_packs) * sku.pack_size_kg
+        + Decimal(tx.quantity_change_kg or 0)
+    ).quantize(Decimal("0.001"))
     return InventoryTransactionOut(
         id=tx.id,
         sku_id=tx.sku_id,
@@ -412,6 +439,7 @@ def record_inventory_transaction(
         supplier_name=supplier_name,
         transaction_type=tx.transaction_type,
         quantity_change_packs=tx.quantity_change_packs,
+        quantity_change_kg=Decimal(tx.quantity_change_kg or 0).quantize(Decimal("0.001")),
         weight_change_kg=weight_change,
         unit_cost=tx.unit_cost,
         reference_type=tx.reference_type,
@@ -445,42 +473,149 @@ def record_stocktake(
         raise HTTPException(status_code=404, detail="SKU not found for this business")
     sku, product_name = sku_row
 
-    previous_packs = get_sku_stock_map(db, business_id, [sku.id]).get(sku.id, 0)
-    counted_packs = int(payload.counted_packs)
-    delta = counted_packs - previous_packs
+    packs_map, loose_map = get_sku_stock_maps(db, business_id, [sku.id])
+    previous_packs = packs_map.get(sku.id, 0)
+    previous_loose = loose_map.get(sku.id, Decimal("0"))
+    user_note = payload.note.strip() if payload.note and payload.note.strip() else None
 
-    if delta == 0:
-        return StocktakeResultOut(
-            previous_packs=previous_packs,
-            counted_packs=counted_packs,
-            delta_packs=0,
-            transaction=None,
+    counted_packs = payload.counted_packs if payload.counted_packs is not None else previous_packs
+    counted_loose = (
+        payload.counted_loose_kg if payload.counted_loose_kg is not None else previous_loose
+    )
+    delta_packs = int(counted_packs) - previous_packs
+    delta_loose = (Decimal(counted_loose) - previous_loose).quantize(Decimal("0.001"))
+
+    def _build_tx_out(tx: InventoryTransaction) -> InventoryTransactionOut:
+        weight_change = (
+            Decimal(tx.quantity_change_packs) * sku.pack_size_kg
+            + Decimal(tx.quantity_change_kg or 0)
+        ).quantize(Decimal("0.001"))
+        return InventoryTransactionOut(
+            id=tx.id,
+            sku_id=tx.sku_id,
+            sku=sku.sku,
+            product_name=product_name,
+            pack_size_kg=sku.pack_size_kg,
+            supplier_id=None,
+            supplier_name=None,
+            transaction_type=tx.transaction_type,
+            quantity_change_packs=tx.quantity_change_packs,
+            quantity_change_kg=Decimal(tx.quantity_change_kg or 0).quantize(Decimal("0.001")),
+            weight_change_kg=weight_change,
+            unit_cost=None,
+            reference_type=tx.reference_type,
+            reference_id=tx.reference_id,
+            note=tx.note,
+            created_at=tx.created_at,
         )
 
-    tx_type = "adjustment_in" if delta > 0 else "adjustment_out"
-    user_note = payload.note.strip() if payload.note and payload.note.strip() else None
-    auto_note = (
-        f"Stocktake: counted {counted_packs} packs vs system {previous_packs}; "
-        f"adjustment {delta:+d}."
-    )
-    note = f"{auto_note} {user_note}" if user_note else auto_note
+    pack_tx_out: InventoryTransactionOut | None = None
+    kg_tx_out: InventoryTransactionOut | None = None
 
+    if delta_packs != 0:
+        tx_type = "adjustment_in" if delta_packs > 0 else "adjustment_out"
+        auto_note = (
+            f"Stocktake: counted {counted_packs} packs vs system {previous_packs}; "
+            f"adjustment {delta_packs:+d}."
+        )
+        note = f"{auto_note} {user_note}" if user_note else auto_note
+        tx = InventoryTransaction(
+            business_id=business_id,
+            sku_id=sku.id,
+            transaction_type=tx_type,
+            quantity_change_packs=delta_packs,
+            quantity_change_kg=Decimal("0"),
+            reference_type="stocktake",
+            note=note,
+        )
+        db.add(tx)
+        db.flush()
+        pack_tx_out = _build_tx_out(tx)
+
+    if delta_loose != Decimal("0.000"):
+        tx_type = "adjustment_in" if delta_loose > 0 else "adjustment_out"
+        auto_note = (
+            f"Stocktake loose bin: counted {counted_loose} kg vs system {previous_loose} kg; "
+            f"adjustment {delta_loose:+} kg."
+        )
+        note = f"{auto_note} {user_note}" if user_note else auto_note
+        kg_tx = InventoryTransaction(
+            business_id=business_id,
+            sku_id=sku.id,
+            transaction_type=tx_type,
+            quantity_change_packs=0,
+            quantity_change_kg=delta_loose,
+            reference_type="stocktake",
+            note=note,
+        )
+        db.add(kg_tx)
+        db.flush()
+        kg_tx_out = _build_tx_out(kg_tx)
+
+    if delta_packs != 0 or delta_loose != Decimal("0.000"):
+        db.commit()
+
+    return StocktakeResultOut(
+        previous_packs=previous_packs,
+        counted_packs=int(counted_packs),
+        delta_packs=delta_packs,
+        previous_loose_kg=previous_loose,
+        counted_loose_kg=Decimal(counted_loose).quantize(Decimal("0.001")),
+        delta_loose_kg=delta_loose,
+        transaction=pack_tx_out,
+        kg_transaction=kg_tx_out,
+    )
+
+
+def open_bag(
+    db: Session, business_id: int, sku_id: int, packs: int, note: str | None = None
+) -> InventoryTransactionOut:
+    """Open sealed bag(s) into the loose-kg bin.
+
+    Posts one conversion ledger row with packs = -n and loose kg =
+    +n * pack_size_kg, so total physical kg is conserved.
+    """
+    sku_row = db.execute(
+        select(ProductSKU, Product.name)
+        .join(Product, Product.id == ProductSKU.product_id)
+        .where(
+            ProductSKU.id == sku_id,
+            ProductSKU.business_id == business_id,
+            ProductSKU.is_active.is_(True),
+        )
+        .with_for_update()
+    ).first()
+    if not sku_row:
+        raise HTTPException(status_code=404, detail="SKU not found for this business")
+    sku, product_name = sku_row
+
+    packs = int(packs)
+    if packs <= 0:
+        raise HTTPException(status_code=400, detail="Number of bags to open must be at least 1")
+
+    available_packs = get_sku_stock_map(db, business_id, [sku.id]).get(sku.id, 0)
+    if available_packs < packs:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot open {packs} bag(s): only {available_packs} sealed packs in stock",
+        )
+
+    loose_kg = (Decimal(packs) * sku.pack_size_kg).quantize(Decimal("0.001"))
+    clean_note = note.strip() if note and note.strip() else None
     tx = InventoryTransaction(
         business_id=business_id,
         sku_id=sku.id,
-        transaction_type=tx_type,
-        quantity_change_packs=delta,
-        reference_type="stocktake",
-        note=note,
+        transaction_type="bag_open",
+        quantity_change_packs=-packs,
+        quantity_change_kg=loose_kg,
+        reference_type="bag_open",
+        note=clean_note or f"Opened {packs} bag(s) into loose bin (+{loose_kg} kg)",
     )
     db.add(tx)
     db.commit()
     db.refresh(tx)
 
-    weight_change = (Decimal(tx.quantity_change_packs) * sku.pack_size_kg).quantize(
-        Decimal("0.001")
-    )
-    tx_out = InventoryTransactionOut(
+    return InventoryTransactionOut(
         id=tx.id,
         sku_id=tx.sku_id,
         sku=sku.sku,
@@ -490,18 +625,16 @@ def record_stocktake(
         supplier_name=None,
         transaction_type=tx.transaction_type,
         quantity_change_packs=tx.quantity_change_packs,
-        weight_change_kg=weight_change,
+        quantity_change_kg=Decimal(tx.quantity_change_kg).quantize(Decimal("0.001")),
+        weight_change_kg=(
+            Decimal(tx.quantity_change_packs) * sku.pack_size_kg
+            + Decimal(tx.quantity_change_kg)
+        ).quantize(Decimal("0.001")),
         unit_cost=None,
         reference_type=tx.reference_type,
         reference_id=tx.reference_id,
         note=tx.note,
         created_at=tx.created_at,
-    )
-    return StocktakeResultOut(
-        previous_packs=previous_packs,
-        counted_packs=counted_packs,
-        delta_packs=delta,
-        transaction=tx_out,
     )
 
 
@@ -537,7 +670,11 @@ def list_inventory_transactions(
             supplier_name=supplier_name,
             transaction_type=tx.transaction_type,
             quantity_change_packs=tx.quantity_change_packs,
-            weight_change_kg=(Decimal(tx.quantity_change_packs) * sku.pack_size_kg).quantize(Decimal("0.001")),
+            quantity_change_kg=Decimal(tx.quantity_change_kg or 0).quantize(Decimal("0.001")),
+            weight_change_kg=(
+                Decimal(tx.quantity_change_packs) * sku.pack_size_kg
+                + Decimal(tx.quantity_change_kg or 0)
+            ).quantize(Decimal("0.001")),
             unit_cost=tx.unit_cost,
             reference_type=tx.reference_type,
             reference_id=tx.reference_id,
@@ -598,6 +735,17 @@ def _serialize_sales(db: Session, business_id: int, sales: list[Sale]) -> list[S
             sku, pname = sku_info[item.sku_id]
             returned_packs = int(item.returned_packs or 0)
             net_packs = max(0, int(item.quantity_packs) - returned_packs)
+            quantity_kg = Decimal(item.quantity_kg) if item.quantity_kg is not None else None
+            returned_kg = Decimal(item.returned_kg or 0)
+            net_kg = (
+                max(Decimal("0"), quantity_kg - returned_kg).quantize(Decimal("0.001"))
+                if quantity_kg is not None
+                else None
+            )
+            if quantity_kg is not None:
+                total_kg = net_kg or Decimal("0.000")
+            else:
+                total_kg = (Decimal(net_packs) * sku.pack_size_kg).quantize(Decimal("0.001"))
             items_out.append(
                 SaleItemOut(
                     id=item.id,
@@ -608,7 +756,10 @@ def _serialize_sales(db: Session, business_id: int, sales: list[Sale]) -> list[S
                     quantity_packs=item.quantity_packs,
                     returned_packs=returned_packs,
                     net_packs=net_packs,
-                    total_kg=(Decimal(net_packs) * sku.pack_size_kg).quantize(Decimal("0.001")),
+                    quantity_kg=quantity_kg,
+                    returned_kg=returned_kg.quantize(Decimal("0.001")),
+                    net_kg=net_kg,
+                    total_kg=total_kg,
                     unit_price=Decimal(item.unit_price).quantize(Decimal("0.01")),
                     line_total=Decimal(item.line_total).quantize(Decimal("0.01")),
                 )
@@ -674,13 +825,18 @@ def create_sale(db: Session, business_id: int, payload: SaleCreate) -> SaleOut:
     if missing_ids:
         raise HTTPException(status_code=404, detail=f"SKU(s) not found: {missing_ids}")
 
-    # Aggregate quantities per SKU so duplicate lines cannot bypass stock validation
-    qty_by_sku: dict[int, int] = {}
+    # Aggregate bag and loose-kg quantities per SKU so duplicate lines cannot
+    # bypass stock validation.
+    packs_by_sku: dict[int, int] = {}
+    kg_by_sku: dict[int, Decimal] = {}
     for item in payload.items:
-        qty_by_sku[item.sku_id] = qty_by_sku.get(item.sku_id, 0) + item.quantity_packs
+        if item.quantity_kg is not None:
+            kg_by_sku[item.sku_id] = kg_by_sku.get(item.sku_id, Decimal("0")) + item.quantity_kg
+        else:
+            packs_by_sku[item.sku_id] = packs_by_sku.get(item.sku_id, 0) + int(item.quantity_packs)
 
-    stock_map = get_sku_stock_map(db, business_id, requested_sku_ids)
-    for sid, needed_qty in qty_by_sku.items():
+    stock_map, loose_map = get_sku_stock_maps(db, business_id, requested_sku_ids)
+    for sid, needed_qty in packs_by_sku.items():
         available = stock_map.get(sid, 0)
         if available < needed_qty:
             sku_code = sku_map[sid][0].sku
@@ -688,13 +844,55 @@ def create_sale(db: Session, business_id: int, payload: SaleCreate) -> SaleOut:
                 status_code=409,
                 detail=f"Insufficient stock for {sku_code}: available {available} packs, requested {needed_qty} packs",
             )
+    for sid, needed_kg in kg_by_sku.items():
+        available_kg = loose_map.get(sid, Decimal("0"))
+        if available_kg < needed_kg:
+            sku_code = sku_map[sid][0].sku
+            raise HTTPException(
+                status_code=409,
+                detail=f"Insufficient loose stock for {sku_code}: available {available_kg} kg, requested {needed_kg} kg. Open a bag first if needed.",
+            )
 
     is_wholesale = customer is not None and customer.customer_type == "wholesale"
-    resolved_items: list[tuple[int, int, Decimal, Decimal]] = []
+    resolved_items: list[dict] = []
     subtotal_amount = Decimal("0.00")
 
     for item in payload.items:
         sku, _ = sku_map[item.sku_id]
+        is_kg_line = item.quantity_kg is not None
+
+        if is_kg_line:
+            quantity = Decimal(item.quantity_kg)
+            if item.unit_price is not None:
+                unit_price = Decimal(item.unit_price)
+            else:
+                # Default loose rate = applicable bag price / bag kg.
+                pack_price = (
+                    sku.wholesale_price
+                    if is_wholesale and sku.wholesale_price is not None
+                    else sku.selling_price
+                )
+                if pack_price is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"No per-kg price available for {sku.sku}; provide a unit price on the bill",
+                    )
+                unit_price = Decimal(pack_price) / sku.pack_size_kg
+            unit_price = unit_price.quantize(Decimal("0.01"))
+            line_total = (quantity * unit_price).quantize(Decimal("0.01"))
+            resolved_items.append(
+                {
+                    "sku_id": item.sku_id,
+                    "packs": 0,
+                    "kg": quantity,
+                    "unit_price": unit_price,
+                    "line_total": line_total,
+                }
+            )
+            subtotal_amount += line_total
+            continue
+
+        quantity_packs = int(item.quantity_packs)
         if item.unit_price is not None:
             unit_price = item.unit_price
         elif is_wholesale and sku.wholesale_price is not None:
@@ -707,9 +905,17 @@ def create_sale(db: Session, business_id: int, payload: SaleCreate) -> SaleOut:
                 detail=f"No selling price configured for {sku.sku}; provide a unit price on the bill",
             )
         unit_price = Decimal(unit_price).quantize(Decimal("0.01"))
-        line_total = (Decimal(item.quantity_packs) * unit_price).quantize(Decimal("0.01"))
+        line_total = (Decimal(quantity_packs) * unit_price).quantize(Decimal("0.01"))
         subtotal_amount += line_total
-        resolved_items.append((item.sku_id, item.quantity_packs, unit_price, line_total))
+        resolved_items.append(
+            {
+                "sku_id": item.sku_id,
+                "packs": quantity_packs,
+                "kg": None,
+                "unit_price": unit_price,
+                "line_total": line_total,
+            }
+        )
 
     discount_amount = Decimal(payload.discount_amount).quantize(Decimal("0.01"))
     extra_charges = Decimal(payload.extra_charges).quantize(Decimal("0.01"))
@@ -754,27 +960,44 @@ def create_sale(db: Session, business_id: int, payload: SaleCreate) -> SaleOut:
     db.flush()
     sale.bill_number = f"HT-{sale.id:05d}"
 
-    for sku_id, qty, unit_price, line_total in resolved_items:
+    for line in resolved_items:
+        sku_id = line["sku_id"]
         db.add(
             SaleItem(
                 sale_id=sale.id,
                 sku_id=sku_id,
-                quantity_packs=qty,
-                unit_price=unit_price,
-                line_total=line_total,
+                quantity_packs=line["packs"],
+                quantity_kg=line["kg"],
+                unit_price=line["unit_price"],
+                line_total=line["line_total"],
             )
         )
-        db.add(
-            InventoryTransaction(
-                business_id=business_id,
-                sku_id=sku_id,
-                transaction_type="sale_out",
-                quantity_change_packs=-qty,
-                reference_type="sale",
-                reference_id=sale.id,
-                note=f"Bill {sale.bill_number}",
+        if line["kg"] is not None:
+            db.add(
+                InventoryTransaction(
+                    business_id=business_id,
+                    sku_id=sku_id,
+                    transaction_type="sale_out",
+                    quantity_change_packs=0,
+                    quantity_change_kg=-line["kg"],
+                    reference_type="sale",
+                    reference_id=sale.id,
+                    note=f"Bill {sale.bill_number} (loose {line['kg']} kg)",
+                )
             )
-        )
+        else:
+            db.add(
+                InventoryTransaction(
+                    business_id=business_id,
+                    sku_id=sku_id,
+                    transaction_type="sale_out",
+                    quantity_change_packs=-line["packs"],
+                    quantity_change_kg=Decimal("0"),
+                    reference_type="sale",
+                    reference_id=sale.id,
+                    note=f"Bill {sale.bill_number}",
+                )
+            )
 
     if paid_amount > Decimal("0.00"):
         payment = Payment(
@@ -862,13 +1085,28 @@ def return_sale_items(
         raise HTTPException(status_code=409, detail="Cancelled bills cannot accept partial returns")
 
     item_map = {item.id: item for item in sale.items}
-    qty_by_item_id: dict[int, int] = {}
+    return_packs: dict[int, int] = {}
+    return_kg: dict[int, Decimal] = {}
     for req in payload.items:
-        if req.sale_item_id not in item_map:
+        item = item_map.get(req.sale_item_id)
+        if item is None:
             raise HTTPException(status_code=404, detail=f"Sale item {req.sale_item_id} not found on this bill")
-        qty_by_item_id[req.sale_item_id] = qty_by_item_id.get(req.sale_item_id, 0) + req.quantity_packs
+        if item.quantity_kg is not None:
+            if req.quantity_kg is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Item #{item.id} is a loose-kg line; return quantity in kg",
+                )
+            return_kg[item.id] = return_kg.get(item.id, Decimal("0")) + req.quantity_kg
+        else:
+            if req.quantity_packs is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Item #{item.id} is a bag line; return quantity in packs",
+                )
+            return_packs[item.id] = return_packs.get(item.id, 0) + req.quantity_packs
 
-    for item_id, req_qty in qty_by_item_id.items():
+    for item_id, req_qty in return_packs.items():
         item = item_map[item_id]
         returnable = int(item.quantity_packs) - int(item.returned_packs or 0)
         if req_qty > returnable:
@@ -877,7 +1115,16 @@ def return_sale_items(
                 detail=f"Cannot return {req_qty} packs for item #{item.id}; only {returnable} packs remaining",
             )
 
-    sku_ids = sorted({item_map[iid].sku_id for iid in qty_by_item_id})
+    for item_id, req_kg in return_kg.items():
+        item = item_map[item_id]
+        returnable_kg = Decimal(item.quantity_kg) - Decimal(item.returned_kg or 0)
+        if req_kg > returnable_kg:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot return {req_kg} kg for item #{item.id}; only {returnable_kg} kg remaining",
+            )
+
+    sku_ids = sorted({item_map[iid].sku_id for iid in list(return_packs) + list(return_kg)})
     db.scalars(
         select(ProductSKU)
         .where(ProductSKU.business_id == business_id, ProductSKU.id.in_(sku_ids))
@@ -890,7 +1137,7 @@ def return_sale_items(
     tx_note = f"Partial return on {bill_number}" + (f" ({reason})" if reason else "")
 
     raw_return_value = Decimal("0.00")
-    for item_id, req_qty in qty_by_item_id.items():
+    for item_id, req_qty in return_packs.items():
         item = item_map[item_id]
         item.returned_packs = int(item.returned_packs or 0) + req_qty
         raw_return_value += (Decimal(req_qty) * Decimal(item.unit_price)).quantize(Decimal("0.01"))
@@ -900,6 +1147,24 @@ def return_sale_items(
                 sku_id=item.sku_id,
                 transaction_type="sale_return_in",
                 quantity_change_packs=req_qty,
+                quantity_change_kg=Decimal("0"),
+                reference_type="sale_return",
+                reference_id=sale.id,
+                note=tx_note,
+            )
+        )
+
+    for item_id, req_kg in return_kg.items():
+        item = item_map[item_id]
+        item.returned_kg = Decimal(item.returned_kg or 0) + req_kg
+        raw_return_value += (req_kg * Decimal(item.unit_price)).quantize(Decimal("0.01"))
+        db.add(
+            InventoryTransaction(
+                business_id=business_id,
+                sku_id=item.sku_id,
+                transaction_type="sale_return_in",
+                quantity_change_packs=0,
+                quantity_change_kg=req_kg,
                 reference_type="sale_return",
                 reference_id=sale.id,
                 note=tx_note,
@@ -987,19 +1252,37 @@ def cancel_sale(
 
     for item in sale.items:
         remaining_packs = max(0, int(item.quantity_packs) - int(item.returned_packs or 0))
-        if remaining_packs == 0:
-            continue
-        db.add(
-            InventoryTransaction(
-                business_id=business_id,
-                sku_id=item.sku_id,
-                transaction_type="sale_cancel_in",
-                quantity_change_packs=remaining_packs,
-                reference_type="sale_cancel",
-                reference_id=sale.id,
-                note=tx_note,
+        if remaining_packs > 0:
+            db.add(
+                InventoryTransaction(
+                    business_id=business_id,
+                    sku_id=item.sku_id,
+                    transaction_type="sale_cancel_in",
+                    quantity_change_packs=remaining_packs,
+                    quantity_change_kg=Decimal("0"),
+                    reference_type="sale_cancel",
+                    reference_id=sale.id,
+                    note=tx_note,
+                )
             )
-        )
+        if item.quantity_kg is not None:
+            remaining_kg = max(
+                Decimal("0"),
+                Decimal(item.quantity_kg) - Decimal(item.returned_kg or 0),
+            )
+            if remaining_kg > 0:
+                db.add(
+                    InventoryTransaction(
+                        business_id=business_id,
+                        sku_id=item.sku_id,
+                        transaction_type="sale_cancel_in",
+                        quantity_change_packs=0,
+                        quantity_change_kg=remaining_kg,
+                        reference_type="sale_cancel",
+                        reference_id=sale.id,
+                        note=tx_note,
+                    )
+                )
 
     allocated_paid = sum((Decimal(a.amount) for a in sale.allocations), Decimal("0.00")).quantize(
         Decimal("0.01")
@@ -1110,7 +1393,7 @@ def get_period_summary(
         .order_by(Product.name, ProductSKU.pack_size_kg)
     ).all()
     sku_lookup = {sku.id: sku for sku, _ in sku_rows}
-    stock_map = get_sku_stock_map(db, business_id, [sku.id for sku, _ in sku_rows])
+    stock_map, loose_stock_map = get_sku_stock_maps(db, business_id, [sku.id for sku, _ in sku_rows])
 
     bills_count = 0
     cancelled_count = 0
@@ -1137,11 +1420,28 @@ def get_period_summary(
         new_credit_given += max(Decimal("0.00"), sale_net_total - sale_paid)
 
         for item in sale.items:
+            sku = sku_lookup.get(item.sku_id) or db.get(ProductSKU, item.sku_id)
+
+            # Loose-kg line: packs are always 0; weight and cost scale by kg.
+            if item.quantity_kg is not None:
+                net_kg = max(
+                    Decimal("0.000"),
+                    Decimal(item.quantity_kg) - Decimal(item.returned_kg or 0),
+                )
+                if net_kg == 0:
+                    continue
+                total_kg_sold += net_kg
+                if sku and sku.purchase_cost is not None and sku.pack_size_kg:
+                    cost_per_kg = Decimal(sku.purchase_cost) / sku.pack_size_kg
+                    estimated_cost += (net_kg * cost_per_kg).quantize(Decimal("0.01"))
+                elif sku:
+                    items_missing_cost_count += 1
+                continue
+
             net_packs = max(0, int(item.quantity_packs) - int(item.returned_packs or 0))
             if net_packs == 0:
                 continue
             total_packs_sold += net_packs
-            sku = sku_lookup.get(item.sku_id) or db.get(ProductSKU, item.sku_id)
             if sku:
                 total_kg_sold += (Decimal(net_packs) * sku.pack_size_kg).quantize(
                     Decimal("0.001")
@@ -1167,11 +1467,19 @@ def get_period_summary(
     total_collected = sum(method_totals.values(), Decimal("0.00")).quantize(Decimal("0.01"))
     estimated_profit = (total_sales_amount - estimated_cost).quantize(Decimal("0.01"))
 
-    low_stock_skus = [
-        serialize_sku(sku, pname, stock_map.get(sku.id, 0))
-        for sku, pname in sku_rows
-        if stock_map.get(sku.id, 0) <= int(sku.reorder_level_packs or 0)
-    ]
+    # Reorder is judged on total sellable weight (sealed bags + loose bin), so
+    # opening a bag does not by itself make rice "low stock". The per-SKU pack
+    # threshold is converted to kg using that SKU's bag size.
+    low_stock_skus = []
+    for sku, pname in sku_rows:
+        packs = stock_map.get(sku.id, 0)
+        loose = loose_stock_map.get(sku.id, Decimal("0"))
+        total_kg = Decimal(packs) * sku.pack_size_kg + Decimal(loose)
+        reorder_kg = Decimal(int(sku.reorder_level_packs or 0)) * sku.pack_size_kg
+        if total_kg <= reorder_kg:
+            low_stock_skus.append(
+                serialize_sku(sku, pname, packs, loose)
+            )
 
     return DailySummaryOut(
         period=period,
@@ -1407,7 +1715,16 @@ def get_customer_statement(
             ))
             continue
 
-        net_packs = sum(max(0, int(i.quantity_packs) - int(i.returned_packs or 0)) for i in sale.items)
+        net_bags = 0
+        net_loose_kg = Decimal("0.000")
+        for i in sale.items:
+            if i.quantity_kg is not None:
+                net_loose_kg += max(
+                    Decimal("0.000"),
+                    Decimal(i.quantity_kg) - Decimal(i.returned_kg or 0),
+                )
+            else:
+                net_bags += max(0, int(i.quantity_packs) - int(i.returned_packs or 0))
         if sale.status == "cancelled":
             raw_events.append((
                 sale.created_at, 0, sale.id,
@@ -1425,7 +1742,13 @@ def get_customer_statement(
                 (Decimal(sale.total_amount) - Decimal(sale.returned_amount or 0)).quantize(Decimal("0.01")),
             )
             total_billed += net_total
-            desc = f"Bill · {net_packs} packs"
+            qty_parts: list[str] = []
+            if net_bags:
+                qty_parts.append(f"{net_bags} bag{'s' if net_bags != 1 else ''}")
+            if net_loose_kg > 0:
+                kg_label = f"{net_loose_kg:.3f}".rstrip("0").rstrip(".")
+                qty_parts.append(f"{kg_label} kg loose")
+            desc = "Bill · " + (", ".join(qty_parts) if qty_parts else "items")
             if Decimal(sale.returned_amount or 0) > Decimal("0.00"):
                 desc += f" (after ₹{Decimal(sale.returned_amount).quantize(Decimal('0.01'))} return)"
             raw_events.append((
