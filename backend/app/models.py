@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from sqlalchemy import (
-    BigInteger, Boolean, DateTime, ForeignKey, Numeric, String, Text,
+    BigInteger, Boolean, DateTime, ForeignKey, JSON, Numeric, String, Text,
     CheckConstraint, UniqueConstraint, func, text
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -157,3 +157,57 @@ class PaymentAllocation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     payment: Mapped[Payment] = relationship(back_populates="allocations")
     sale: Mapped[Sale] = relationship(back_populates="allocations")
+
+
+class StaffUser(Base):
+    """A login for the shop. Roles: owner / manager / cashier.
+
+    A user may have a strong password (owner/manager) and/or a numeric PIN
+    (cashier quick login); the same login endpoint verifies either hash.
+    """
+
+    __tablename__ = "staff_users"
+    __table_args__ = (
+        # Usernames are globally unique so login is unambiguous; this product
+        # is deployed as one private instance per shop (one business per DB).
+        UniqueConstraint("username", name="uq_staff_username"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"), nullable=False, index=True)
+    full_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    # Stored normalised to lower-case. UniqueConstraint below also indexes it.
+    username: Mapped[str] = mapped_column(String(60), nullable=False)
+    role: Mapped[str] = mapped_column(String(20), nullable=False, default="cashier", server_default=text("'cashier'"))
+    password_hash: Mapped[str | None] = mapped_column(String(255))
+    pin_hash: Mapped[str | None] = mapped_column(String(255))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AuditLog(Base):
+    """Append-only record of who did what, for accountability and disputes."""
+
+    __tablename__ = "audit_logs"
+    __table_args__ = (
+        # Fast per-business, newest-first audit viewer.
+        # (business_id is nullable so pre-authentication events can be stored.)
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    business_id: Mapped[int | None] = mapped_column(ForeignKey("businesses.id"), index=True)
+    staff_id: Mapped[int | None] = mapped_column(
+        ForeignKey("staff_users.id", ondelete="SET NULL"), index=True
+    )
+    actor_name: Mapped[str | None] = mapped_column(String(150))
+    action: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
+    entity_type: Mapped[str | None] = mapped_column(String(40))
+    entity_id: Mapped[str | None] = mapped_column(String(60))
+    summary: Mapped[str | None] = mapped_column(Text)
+    details: Mapped[dict | None] = mapped_column(JSON)
+    ip_address: Mapped[str | None] = mapped_column(String(45))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )

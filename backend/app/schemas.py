@@ -338,3 +338,118 @@ class CustomerStatementEntry(BaseModel):
 class CustomerStatementOut(BaseModel):
     customer: CustomerOut
     entries: list[CustomerStatementEntry]
+
+
+# --------------------------------------------------------------------------- #
+# Auth, staff and audit
+# --------------------------------------------------------------------------- #
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=60)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class SetupRequest(BaseModel):
+    # Optional because an existing shop (the friend's real DB) already has a
+    # business row; only brand-new databases need a name.
+    business_name: str | None = Field(default=None, max_length=150)
+    full_name: str = Field(min_length=1, max_length=150)
+    username: str = Field(min_length=3, max_length=60)
+    password: str = Field(min_length=6, max_length=200)
+
+    @field_validator("username")
+    @classmethod
+    def _username_format(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not all(ch.isalnum() or ch in "._-" for ch in cleaned):
+            raise ValueError("Username may contain letters, numbers, dot, underscore or hyphen")
+        return cleaned
+
+
+class StaffCreate(BaseModel):
+    full_name: str = Field(min_length=1, max_length=150)
+    username: str = Field(min_length=3, max_length=60)
+    role: Literal["owner", "manager", "cashier"] = "cashier"
+    password: str | None = Field(default=None, min_length=6, max_length=200)
+    pin: str | None = Field(default=None, min_length=4, max_length=12)
+
+    @field_validator("username")
+    @classmethod
+    def _username_format(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not all(ch.isalnum() or ch in "._-" for ch in cleaned):
+            raise ValueError("Username may contain letters, numbers, dot, underscore or hyphen")
+        return cleaned
+
+    @field_validator("pin")
+    @classmethod
+    def _pin_digits(cls, value: str | None) -> str | None:
+        if value is not None and not value.isdigit():
+            raise ValueError("PIN must be digits only")
+        return value
+
+    @model_validator(mode="after")
+    def _need_credential(self):
+        if not self.password and not self.pin:
+            raise ValueError("Provide a password or a PIN for the staff account")
+        return self
+
+
+class StaffUpdate(BaseModel):
+    full_name: str | None = Field(default=None, min_length=1, max_length=150)
+    role: Literal["owner", "manager", "cashier"] | None = None
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=6, max_length=200)
+    pin: str | None = Field(default=None, min_length=4, max_length=12)
+
+    @field_validator("pin")
+    @classmethod
+    def _pin_digits(cls, value: str | None) -> str | None:
+        if value is not None and not value.isdigit():
+            raise ValueError("PIN must be digits only")
+        return value
+
+
+class StaffOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    business_id: int
+    full_name: str
+    username: str
+    role: str
+    is_active: bool
+    last_login_at: datetime | None = None
+    created_at: datetime
+
+
+class AuthSessionOut(BaseModel):
+    token: str
+    token_type: str = "bearer"
+    staff: StaffOut
+    business_id: int
+    business: BusinessProfileOut
+
+
+class AuthStatusOut(BaseModel):
+    setup_required: bool
+    business_name: str | None = None
+
+
+class AuthMeOut(BaseModel):
+    staff: StaffOut
+    business_id: int
+    business: BusinessProfileOut
+
+
+class AuditLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    business_id: int | None
+    staff_id: int | None
+    actor_name: str | None
+    action: str
+    entity_type: str | None
+    entity_id: str | None
+    summary: str | None
+    details: dict | None
+    ip_address: str | None
+    created_at: datetime

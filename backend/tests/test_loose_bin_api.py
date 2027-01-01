@@ -1,15 +1,36 @@
-"""TEMPORARY end-to-end HTTP smoke for loose-bin. Deleted after verification."""
+"""End-to-end HTTP smoke for the loose-bin flow through the real API stack."""
 
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.models import StaffUser
+from app.security import hash_secret
 
-client = TestClient(app)
+
+def _owner_client(db, business) -> TestClient:
+    owner = StaffUser(
+        business_id=business.id,
+        full_name="Shop Owner",
+        username="owner",
+        role="owner",
+        password_hash=hash_secret("owner-pass-123"),
+    )
+    db.add(owner)
+    db.commit()
+
+    client = TestClient(app)
+    response = client.post(
+        "/auth/login", json={"username": "owner", "password": "owner-pass-123"}
+    )
+    assert response.status_code == 200, response.text
+    client.headers["Authorization"] = f"Bearer {response.json()['token']}"
+    return client
 
 
 def test_http_loose_bin_full_flow(db, business, sku_factory, customer_factory):
+    client = _owner_client(db, business)
     sku = sku_factory(
         business,
         opening_packs=4,

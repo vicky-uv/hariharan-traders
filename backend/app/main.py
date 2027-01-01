@@ -1,13 +1,22 @@
 from datetime import date
 from typing import Literal
-from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .database import Base, engine, get_db
 from .models import Business, Product, ProductSKU, Customer, Supplier
+from .security import (
+    AuthError,
+    authenticate_token,
+    has_permission,
+    resolve_business_route,
+)
+from .audit import audit_business_request
+from .auth_api import router as auth_router
 from .schemas import (
     BusinessProfileOut, BusinessProfileUpdate,
     ProductCreate, ProductOut, SKUCreate, SKUPriceUpdate, SKUOut,
@@ -46,7 +55,7 @@ from .services import (
     upsert_customer_opening_balance,
 )
 
-app = FastAPI(title="Hariharan Traders API", version="0.4.0")
+app = FastAPI(title="Hariharan Traders API", version="0.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -55,6 +64,87 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Paths that never require a token. /auth/me is authenticated but has no
+# business id, so it is handled separately below.
+PUBLIC_PATHS = {
+    "/health",
+    "/auth/status",
+    "/auth/setup",
+    "/auth/login",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+}
+
+
+def _auth_error_response(status_code: int, detail: str) -> JSONResponse:
+    # The auth middleware runs outside CORSMiddleware's response handling for
+    # short-circuited requests, so add the dev origin header explicitly.
+    return JSONResponse(
+        status_code=status_code,
+        content={"detail": detail},
+        headers={
+            "Access-Control-Allow-Origin": "http://localhost:3000",
+            "Access-Control-Allow-Credentials": "true",
+        },
+    )
+
+
+@app.middleware("http")
+async def auth_and_audit_middleware(request: Request, call_next):
+    path = request.url.path
+    method = request.method
+
+    # CORS preflight and fully public endpoints pass through.
+    if method == "OPTIONS" or path in PUBLIC_PATHS or path.startswith(("/docs", "/redoc")):
+        return await call_next(request)
+
+    staff = None
+    if path.startswith("/businesses/") or path == "/auth/me":
+        try:
+            staff = authenticate_token(request.headers.get("authorization"))
+        except AuthError as exc:
+            return _auth_error_response(exc.status_code, exc.detail)
+        request.state.staff = staff
+
+    decision = None
+    if path.startswith("/businesses/"):
+        decision = resolve_business_route(method, path)
+        # Business tenancy: a token for one shop can never address another
+        # shop's business id (404 rather than 403 to avoid leaking existence).
+        try:
+            path_business_id = int(path.split("/")[2])
+        except (IndexError, ValueError):
+            path_business_id = None
+        if path_business_id is None or path_business_id != staff.business_id:
+            return _auth_error_response(404, "Business not found")
+        if decision is not None and not has_permission(staff.role, decision.permission):
+            return _auth_error_response(403, "Your staff role cannot perform this action.")
+
+    response = await call_next(request)
+
+    # Audit successful business mutations only (not reads, not failed calls).
+    if (
+        staff is not None
+        and decision is not None
+        and method in {"POST", "PUT", "PATCH", "DELETE"}
+        and path.startswith("/businesses/")
+        and response.status_code < 400
+    ):
+        audit_business_request(
+            staff=staff,
+            method=method,
+            path=path,
+            decision=decision,
+            status_code=response.status_code,
+            ip_address=request.client.host if request.client else None,
+        )
+
+    return response
+
+
+app.include_router(auth_router)
 
 # Fresh-database convenience for local development only. This never alters an
 # existing schema; upgrades for databases with data are managed by Alembic
@@ -66,21 +156,6 @@ def create_tables():
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "hariharan-traders-api"}
-
-@app.post("/businesses/seed-demo")
-def seed_demo(db: Session = Depends(get_db)):
-    # Single-shop deployment: if a business already exists (even after the
-    # owner renames it in Settings), keep using it instead of creating a dup.
-    existing = db.scalar(select(Business).where(Business.name == "Hariharan Traders"))
-    if existing is None:
-        existing = db.scalar(select(Business).order_by(Business.id.asc()))
-    if existing:
-        return {"business_id": existing.id, "message": "Business already exists"}
-    business = Business(name="Hariharan Traders")
-    db.add(business)
-    db.commit()
-    db.refresh(business)
-    return {"business_id": business.id, "message": "Demo business created"}
 
 @app.get("/businesses/{business_id}", response_model=BusinessProfileOut)
 def get_business_profile(business_id: int, db: Session = Depends(get_db)):
@@ -177,8 +252,24 @@ def update_sku_prices(
     return serialize_sku(sku, product_name, stock_packs.get(sku.id, 0), loose_map.get(sku.id, 0))
 
 @app.post("/businesses/{business_id}/customers", response_model=CustomerOut)
-def create_customer(business_id: int, payload: CustomerCreate, db: Session = Depends(get_db)):
+def create_customer(
+    business_id: int,
+    payload: CustomerCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     get_business_or_404(db, business_id)
+    # Opening balances are a finance action (manager/owner); a cashier may
+    # still create the customer but cannot set old udhaar in the same call.
+    if (
+        payload.opening_balance is not None
+        and payload.opening_balance > 0
+        and not has_permission(request.state.staff.role, "customers.update")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only a manager or owner can set an opening credit balance.",
+        )
     # opening_balance / opening_date are not Customer columns; the opening
     # balance is posted as a synthetic opening-balance sale via the service.
     customer_data = payload.model_dump(exclude={"opening_balance", "opening_date"})
