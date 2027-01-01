@@ -51,6 +51,31 @@ if ($ComposeFile) {
     Write-Host "[backup] Using compose file: $ComposeFile"
 }
 
+# Compose writes progress to stderr; under $ErrorActionPreference='Stop'
+# PowerShell 5.1 can treat that as a terminating NativeCommandError. Merge
+# stderr and judge success from the real exit code.
+function Invoke-Compose {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$ComposeArgs,
+        [switch]$AllowFailure
+    )
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $exitCode = 0
+    try {
+        & docker compose @ComposeArgs 2>&1 | ForEach-Object { Write-Host "$_" }
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousEap
+    }
+    if ($exitCode -ne 0 -and -not $AllowFailure) {
+        throw "docker compose $($ComposeArgs -join ' ') failed (exit code $exitCode)."
+    }
+    return $exitCode
+}
+
 # --- Resolve database / user from .env if not passed explicitly -------------
 $envFile = Join-Path $RepoRoot ".env"
 if (Test-Path $envFile) {
@@ -77,9 +102,12 @@ $containerPath = "/backups/$fileName"
 $hostPath = Join-Path $BackupDir $fileName
 
 Write-Host "[backup] Dumping database '$DbName' (user '$DbUser') ..."
-& docker compose exec -T db pg_dump -U $DbUser -d $DbName -Fc --no-owner -f $containerPath
-if ($LASTEXITCODE -ne 0) {
-    throw "pg_dump failed with exit code $LASTEXITCODE. Is the db container running? (docker compose ps)"
+$dumpExit = Invoke-Compose -AllowFailure -ComposeArgs @(
+    'exec', '-T', 'db', 'pg_dump', '-U', $DbUser, '-d', $DbName,
+    '-Fc', '--no-owner', '-f', $containerPath
+)
+if ($dumpExit -ne 0) {
+    throw "pg_dump failed with exit code $dumpExit. Is the db container running? (docker compose ps)"
 }
 
 if (-not (Test-Path $hostPath)) {

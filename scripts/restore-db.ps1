@@ -77,6 +77,33 @@ if (Test-Path $envFile) {
 if (-not $DbName) { $DbName = "hariharan" }
 if (-not $DbUser) { $DbUser = "hariharan" }
 
+# Docker Compose writes progress/notices to stderr. With
+# $ErrorActionPreference='Stop', Windows PowerShell 5.1 can turn the first
+# stderr line into a terminating NativeCommandError, so route every compose
+# call through this wrapper: merge stderr into the printed output, never throw
+# on stderr text, and judge success from the real process exit code.
+function Invoke-Compose {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$ComposeArgs,
+        [switch]$AllowFailure
+    )
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $exitCode = 0
+    try {
+        & docker compose @ComposeArgs 2>&1 | ForEach-Object { Write-Host "$_" }
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousEap
+    }
+    if ($exitCode -ne 0 -and -not $AllowFailure) {
+        throw "docker compose $($ComposeArgs -join ' ') failed (exit code $exitCode)."
+    }
+    return $exitCode
+}
+
 if (-not (Test-Path $DumpFile)) {
     throw "Dump file not found: $DumpFile"
 }
@@ -102,8 +129,10 @@ $containerDump = "/backups/$containerFileName"
 
 function Invoke-Psql {
     param([string]$Database, [string]$Sql)
-    & docker compose exec -T db psql -U $DbUser -d $Database -v ON_ERROR_STOP=1 -c $Sql
-    if ($LASTEXITCODE -ne 0) { throw "psql failed (exit $LASTEXITCODE): $Sql" }
+    Invoke-Compose -ComposeArgs @(
+        'exec', '-T', 'db', 'psql', '-U', $DbUser, '-d', $Database,
+        '-v', 'ON_ERROR_STOP=1', '-c', $Sql
+    ) | Out-Null
 }
 
 function Show-RowCounts {
@@ -120,7 +149,9 @@ UNION ALL SELECT 'inventory_transactions', count(*) FROM inventory_transactions
 ORDER BY table_name;
 "@
     Write-Host "[restore] Row counts in '$Database':"
-    & docker compose exec -T db psql -U $DbUser -d $Database -c $sql
+    Invoke-Compose -ComposeArgs @(
+        'exec', '-T', 'db', 'psql', '-U', $DbUser, '-d', $Database, '-c', $sql
+    ) | Out-Null
 }
 
 try {
@@ -139,27 +170,32 @@ try {
         }
 
         Write-Host "[restore] Stopping api container ..."
-        & docker compose stop api
-        if ($LASTEXITCODE -ne 0) { throw "Could not stop api container." }
+        Invoke-Compose -ComposeArgs @('stop', 'api') | Out-Null
 
         try {
             # Kick any lingering connections off the target database.
-            Invoke-Psql -Database "postgres" -Sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DbName' AND pid <> pg_backend_pid();" | Out-Null
+            Invoke-Psql -Database "postgres" -Sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DbName' AND pid <> pg_backend_pid();"
 
             Write-Host "[restore] Restoring into '$DbName' ..."
-            & docker compose exec -T db pg_restore -U $DbUser -d $DbName --clean --if-exists --no-owner $containerDump
             # pg_restore can return non-zero only on real errors; --clean may emit
             # harmless notices, so surface output but check the database afterwards.
-            if ($LASTEXITCODE -ne 0) {
-                Write-Host "[restore] pg_restore reported exit code $LASTEXITCODE (review messages above)." -ForegroundColor Yellow
+            $restoreCode = Invoke-Compose -AllowFailure -ComposeArgs @(
+                'exec', '-T', 'db', 'pg_restore', '-U', $DbUser, '-d', $DbName,
+                '--clean', '--if-exists', '--no-owner', $containerDump
+            )
+            if ($restoreCode -ne 0) {
+                Write-Host "[restore] pg_restore reported exit code $restoreCode (review messages above)." -ForegroundColor Yellow
             }
             Show-RowCounts -Database $DbName
         }
         finally {
             Write-Host "[restore] Starting api container ..."
-            & docker compose start api | Out-Null
+            $startCode = Invoke-Compose -AllowFailure -ComposeArgs @('start', 'api')
+            if ($startCode -ne 0) {
+                Write-Warning "The api container did not start cleanly (exit $startCode). Start it manually with: docker compose $ComposeFile start api"
+            }
         }
-        Write-Host "[restore] Production restore complete. Verify the app at http://localhost:3000" -ForegroundColor Green
+        Write-Host "[restore] Production restore complete. Verify the app (dev http://localhost:3000, prod http://localhost/ or CADDY_HTTP_PORT)." -ForegroundColor Green
     }
     else {
         # ------------------------- SAFE DRILL --------------------------------
@@ -167,10 +203,10 @@ try {
         Invoke-Psql -Database "postgres" -Sql "DROP DATABASE IF EXISTS `"$CheckDb`";" | Out-Null
         Invoke-Psql -Database "postgres" -Sql "CREATE DATABASE `"$CheckDb`";" | Out-Null
 
-        & docker compose exec -T db pg_restore -U $DbUser -d $CheckDb --no-owner $containerDump
-        if ($LASTEXITCODE -ne 0) {
-            throw "pg_restore into scratch database failed (exit $LASTEXITCODE). The backup may be corrupt."
-        }
+        Invoke-Compose -ComposeArgs @(
+            'exec', '-T', 'db', 'pg_restore', '-U', $DbUser, '-d', $CheckDb,
+            '--no-owner', $containerDump
+        ) | Out-Null
 
         Show-RowCounts -Database $CheckDb
 
