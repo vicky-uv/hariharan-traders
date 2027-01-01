@@ -133,17 +133,19 @@ export function SettingsTab({ business, onSaved, onNotice, onError }: Props) {
         <div
           style={{
             marginTop: 16,
-            background: "#fffaeb",
-            border: "1px solid #fedf89",
-            color: "#b54708",
+            background: "#ecfdf3",
+            border: "1px solid #a6f4c5",
+            color: "#027a48",
             borderRadius: 8,
             padding: "10px 12px",
             fontSize: 12.5,
             lineHeight: 1.6,
           }}
         >
-          Staff logins and roles are the next safety step — until then, anyone who can open
-          this PC can create, edit and cancel bills.
+          Staff logins, roles and the audit trail are managed in the{" "}
+          <strong>Staff &amp; Roles</strong> and <strong>Audit Trail</strong> panels below.
+          Cashier logins can bill and collect payments but cannot cancel bills, change
+          prices/stock, merge customers or view profit reports.
         </div>
       </section>
     </div>

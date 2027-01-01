@@ -5,6 +5,7 @@ import {
   API,
   BusinessProfile,
   Customer,
+  Role,
   SKU,
   Sale,
   formatDateTime,
@@ -47,6 +48,7 @@ type Props = {
   skus: SKU[];
   customers: Customer[];
   sales: Sale[];
+  role: Role;
   onRefresh: () => Promise<void>;
   onNotice: (msg: string) => void;
   onError: (err: string) => void;
@@ -105,10 +107,12 @@ export function BillingTab({
   skus,
   customers,
   sales,
+  role,
   onRefresh,
   onNotice,
   onError,
 }: Props) {
+  const canCancelBills = role === "owner" || role === "manager";
   const firstAvailableSku =
     skus.find((s) => s.stock_packs > 0 || Number(s.loose_stock_kg) > 0) ?? skus[0];
   const billsPager = usePagination(sales, BILLS_PAGE_SIZE);
@@ -1104,7 +1108,7 @@ export function BillingTab({
                             Return
                           </button>
                         )}
-                        {sale.status !== "cancelled" && (
+                        {sale.status !== "cancelled" && canCancelBills && (
                           <button
                             type="button"
                             onClick={() => {

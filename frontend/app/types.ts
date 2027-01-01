@@ -1,5 +1,51 @@
 export const API = process.env.NEXT_PUBLIC_API_URL || "/api-proxy";
 
+export type Role = "owner" | "manager" | "cashier";
+
+export const ROLE_LABELS: Record<Role, string> = {
+  owner: "Owner",
+  manager: "Manager",
+  cashier: "Cashier",
+};
+
+export type StaffUser = {
+  id: number;
+  business_id: number;
+  full_name: string;
+  username: string;
+  role: Role;
+  is_active: boolean;
+  last_login_at: string | null;
+  created_at: string;
+};
+
+export type AuthSession = {
+  token: string;
+  token_type: string;
+  staff: StaffUser;
+  business_id: number;
+  business: BusinessProfile;
+};
+
+export type AuthStatus = {
+  setup_required: boolean;
+  business_name: string | null;
+};
+
+export type AuditLog = {
+  id: number;
+  business_id: number | null;
+  staff_id: number | null;
+  actor_name: string | null;
+  action: string;
+  entity_type: string | null;
+  entity_id: string | null;
+  summary: string | null;
+  details: Record<string, unknown> | null;
+  ip_address: string | null;
+  created_at: string;
+};
+
 export type BusinessProfile = {
   id: number;
   name: string;

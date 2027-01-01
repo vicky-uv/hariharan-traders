@@ -8,6 +8,7 @@ import {
   Customer,
   CustomerStatement,
   Payment,
+  Role,
   Sale,
   formatDateTime,
   formatMoney,
@@ -37,6 +38,7 @@ type Props = {
   customers: Customer[];
   sales: Sale[];
   payments: Payment[];
+  role: Role;
   onRefresh: () => Promise<void>;
   onNotice: (msg: string) => void;
   onError: (err: string) => void;
@@ -48,10 +50,14 @@ export function CustomersCreditTab({
   customers,
   sales,
   payments,
+  role,
   onRefresh,
   onNotice,
   onError,
 }: Props) {
+  // Cashiers can view credit and record payments, but opening balances,
+  // customer edits and merges are manager/owner finance actions.
+  const canManageCredit = role === "owner" || role === "manager";
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [customerType, setCustomerType] = useState<"retail" | "wholesale">("retail");
@@ -356,21 +362,23 @@ export function CustomersCreditTab({
               </select>
             </label>
           </div>
-          <label style={{ display: "block", marginBottom: 14 }}>
-            <span style={labelStyle}>Opening credit / old udhaar due (₹, optional)</span>
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              placeholder="0.00"
-              value={newOpening}
-              onChange={(e) => setNewOpening(e.target.value)}
-              style={inputStyle}
-            />
-            <span style={{ fontSize: 12, color: "#667085", display: "block", marginTop: 4 }}>
-              Amount this customer already owed before you started using the app. It is collected first when recording payments.
-            </span>
-          </label>
+          {canManageCredit && (
+            <label style={{ display: "block", marginBottom: 14 }}>
+              <span style={labelStyle}>Opening credit / old udhaar due (₹, optional)</span>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                placeholder="0.00"
+                value={newOpening}
+                onChange={(e) => setNewOpening(e.target.value)}
+                style={inputStyle}
+              />
+              <span style={{ fontSize: 12, color: "#667085", display: "block", marginTop: 4 }}>
+                Amount this customer already owed before you started using the app. It is collected first when recording payments.
+              </span>
+            </label>
+          )}
           <button disabled={savingCustomer} style={{ ...buttonStyle, opacity: savingCustomer ? 0.6 : 1 }}>
             {savingCustomer ? "Saving…" : "Add customer"}
           </button>
@@ -603,12 +611,16 @@ export function CustomersCreditTab({
                           <button type="button" onClick={() => openStatement(c.id)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
                             Statement
                           </button>
-                          <button type="button" onClick={() => openCustomerEditor(c)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
-                            Edit
-                          </button>
-                          <button type="button" onClick={() => openOpeningEditor(c)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
-                            {Number(c.opening_balance) > 0 ? "Edit Opening" : "Set Opening"}
-                          </button>
+                          {canManageCredit && (
+                            <button type="button" onClick={() => openCustomerEditor(c)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
+                              Edit
+                            </button>
+                          )}
+                          {canManageCredit && (
+                            <button type="button" onClick={() => openOpeningEditor(c)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
+                              {Number(c.opening_balance) > 0 ? "Edit Opening" : "Set Opening"}
+                            </button>
+                          )}
                           {hasDue && (
                             <>
                               <button type="button" onClick={() => prefillCustomerPayment(c)} style={{ ...secondaryButtonStyle, padding: "6px 10px", fontSize: 12 }}>
