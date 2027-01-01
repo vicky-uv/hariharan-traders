@@ -21,9 +21,14 @@
 .PARAMETER OffsiteDir
     Optional folder to copy each dump to (e.g. a synced cloud-drive folder).
 
+.PARAMETER ComposeFile
+    Compose file the backup should target. Use docker-compose.prod.yml for the
+    production/shop stack (default: dev docker-compose.yml discovery).
+
 .EXAMPLE
     ./scripts/install-backup-task.ps1
     ./scripts/install-backup-task.ps1 -Time "22:30" -OffsiteDir "$env:USERPROFILE\OneDrive\HariharanBackups"
+    ./scripts/install-backup-task.ps1 -ComposeFile docker-compose.prod.yml -OffsiteDir "$env:USERPROFILE\OneDrive\HariharanBackups"
 
     # Remove the task:
     Unregister-ScheduledTask -TaskName "HariharanTraders-DB-Backup" -Confirm:$false
@@ -32,7 +37,8 @@
 param(
     [string]$Time = "21:00",
     [int]$Keep = 14,
-    [string]$OffsiteDir = ""
+    [string]$OffsiteDir = "",
+    [string]$ComposeFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +50,9 @@ if (-not (Test-Path $BackupScript)) {
 }
 
 $argument = "-NoProfile -ExecutionPolicy Bypass -File `"$BackupScript`" -Keep $Keep"
+if ($ComposeFile) {
+    $argument += " -ComposeFile `"$ComposeFile`""
+}
 if ($OffsiteDir) {
     $argument += " -OffsiteDir `"$OffsiteDir`""
 }

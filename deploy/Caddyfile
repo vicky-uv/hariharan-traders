@@ -1,0 +1,17 @@
+# Caddy reverse proxy for the Hariharan Traders shop stack.
+#
+# Hybrid topology: Caddy listens on HTTP port 80 on the shop LAN / Tailscale
+# interface and proxies everything to the Next.js production server, which in
+# turn rewrites /api-proxy/* to the FastAPI container over the internal Docker
+# network. The database and API ports are never published to the host.
+#
+# Remote access is provided by Tailscale (private tailnet) or a Cloudflare
+# Tunnel (see docs/deploy-hybrid.md), so TLS terminates at the tunnel. If you
+# instead point a public DNS name directly at this machine, replace ":80" with
+# the domain (e.g. pos.example.com), publish 443, and Caddy will issue and
+# renew a Let's Encrypt certificate automatically.
+
+:80 {
+	encode gzip
+	reverse_proxy frontend:3000
+}

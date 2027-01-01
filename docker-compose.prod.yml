@@ -1,0 +1,132 @@
+# Production / shop-floor stack for Hariharan Traders (hybrid deployment).
+#
+# Differences from docker-compose.yml (development):
+#   - production images (no uvicorn --reload, no source bind mounts, next start)
+#   - only Caddy publishes a host port (HTTP 80; override with CADDY_HTTP_PORT)
+#   - Postgres and the API are reachable only inside the Docker network
+#   - restart: always + log rotation + health checks
+#   - optional Cloudflare Tunnel service behind the "tunnel" profile
+#
+# Usage:
+#   cp .env.example .env   # then edit passwords / AUTH_SECRET
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# This file uses its own project name and therefore its own Docker volume
+# (hariharan-prod_postgres_data), separate from the dev stack. Migrate data
+# with scripts/restore-db.ps1 -ComposeFile docker-compose.prod.yml.
+
+name: hariharan-prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: postgres:16
+    restart: always
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Host folder for pg_dump backups (see scripts/backup-db.ps1 / backup-db.sh)
+      - ./backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.prod
+    restart: always
+    env_file: .env
+    environment:
+      # Interpolated from .env by Compose; the value must use host "db".
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+      # Comma-separated browser origins allowed to call the API directly.
+      # Same-origin traffic through Caddy/Next does not need this; leave empty
+      # unless you host the frontend on a different origin.
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 30s
+    logging: *default-logging
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prod
+    restart: always
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: /api-proxy
+      # Used by the Next rewrite at server start to reach the API container.
+      INTERNAL_API_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 40s
+    logging: *default-logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    ports:
+      # Defaults to host port 80. Set CADDY_HTTP_PORT=8080 in .env if 80 is taken.
+      - "${CADDY_HTTP_PORT:-80}:80"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+    logging: *default-logging
+
+  # Optional: secure public access without opening router ports.
+  #   1. Create a tunnel in Cloudflare Zero Trust and copy its token.
+  #   2. Put CLOUDFLARE_TUNNEL_TOKEN=... in .env
+  #   3. Start with: docker compose -f docker-compose.prod.yml --profile tunnel up -d
+  #   4. In the tunnel's Public Hostname settings, point the hostname to
+  #      http://caddy:80 (and optionally enable Cloudflare Access OTP).
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: always
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - caddy
+    logging: *default-logging
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:

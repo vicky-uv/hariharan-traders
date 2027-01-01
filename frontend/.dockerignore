@@ -1,0 +1,11 @@
+node_modules
+.next
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+Dockerfile
+Dockerfile.prod
+.dockerignore
+.env
+.env.*
+README.md

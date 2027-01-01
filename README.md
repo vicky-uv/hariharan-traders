@@ -70,6 +70,25 @@ Before real billing, enter the shop's starting position once:
 4. API: http://localhost:8000/docs
 5. Frontend: http://localhost:3000
 
+`docker-compose.yml` is the **development** stack (source bind mounts, uvicorn
+reload, Next dev server, db/api ports published). Do not expose it directly to
+the internet.
+
+## Production / shop deployment (hybrid)
+
+For a real shop, use the hardened production stack:
+
+```powershell
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+It runs production images (no reload/dev server), publishes **only** Caddy on
+port 80, keeps Postgres and the API internal, adds health checks, log rotation
+and `restart: always`, and includes an optional Cloudflare Tunnel service.
+The full cutover, data-migration, backup, Tailscale/tunnel and update runbook
+is in **[`docs/deploy-hybrid.md`](docs/deploy-hybrid.md)**. Linux shops can use
+`scripts/backup-db.sh` with cron.
+
 ## Testing
 
 The backend has a pytest suite covering billing totals, signed-ledger stock

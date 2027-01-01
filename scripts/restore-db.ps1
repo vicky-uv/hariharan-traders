@@ -30,9 +30,13 @@
 .PARAMETER Yes
     Skip the interactive confirmation for -IntoProduction (for automation).
 
+.PARAMETER ComposeFile
+    Optional compose file of the stack to restore (e.g. docker-compose.prod.yml).
+
 .EXAMPLE
     ./scripts/restore-db.ps1 -DumpFile .\backups\hariharan-hariharan-20261231-210000.dump
     ./scripts/restore-db.ps1 -DumpFile .\backups\latest.dump -IntoProduction
+    ./scripts/restore-db.ps1 -DumpFile .\backups\latest.dump -ComposeFile docker-compose.prod.yml -IntoProduction -Yes
 #>
 [CmdletBinding()]
 param(
@@ -43,12 +47,18 @@ param(
     [string]$CheckDb = "hariharan_restore_check",
     [switch]$IntoProduction,
     [switch]$KeepCheck,
-    [switch]$Yes
+    [switch]$Yes,
+    [string]$ComposeFile = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
+
+if ($ComposeFile) {
+    $env:COMPOSE_FILE = $ComposeFile
+    Write-Host "[restore] Using compose file: $ComposeFile"
+}
 
 # --- Resolve .env ------------------------------------------------------------
 $envFile = Join-Path $RepoRoot ".env"

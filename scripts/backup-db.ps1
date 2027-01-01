@@ -19,23 +19,37 @@
     Number of most recent dumps to retain (default 14).
 
 .PARAMETER OffsiteDir
-    Optional folder to copy the new dump to after a successful backup.
+    Optional folder to copy the new dump to after a successful backup. Old
+    dumps in that folder beyond -Keep are also pruned.
+
+.PARAMETER ComposeFile
+    Optional compose file to use (e.g. docker-compose.prod.yml for the
+    production stack). Defaults to docker compose's normal discovery
+    (docker-compose.yml).
 
 .EXAMPLE
     ./scripts/backup-db.ps1
     ./scripts/backup-db.ps1 -Keep 30 -OffsiteDir "$env:USERPROFILE\OneDrive\HariharanBackups"
+    ./scripts/backup-db.ps1 -ComposeFile docker-compose.prod.yml -OffsiteDir D:\USB\ht-backups
 #>
 [CmdletBinding()]
 param(
     [string]$DbName = "",
     [string]$DbUser = "",
     [int]$Keep = 14,
-    [string]$OffsiteDir = ""
+    [string]$OffsiteDir = "",
+    [string]$ComposeFile = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
+
+# Point every `docker compose` call in this process at the chosen stack.
+if ($ComposeFile) {
+    $env:COMPOSE_FILE = $ComposeFile
+    Write-Host "[backup] Using compose file: $ComposeFile"
+}
 
 # --- Resolve database / user from .env if not passed explicitly -------------
 $envFile = Join-Path $RepoRoot ".env"
@@ -92,6 +106,16 @@ if ($OffsiteDir) {
     New-Item -ItemType Directory -Force -Path $OffsiteDir | Out-Null
     Copy-Item $hostPath -Destination $OffsiteDir -Force
     Write-Host "[backup] Offsite copy: $(Join-Path $OffsiteDir $fileName)"
+
+    # Apply the same retention to the offsite folder so a synced cloud drive
+    # or USB disk does not accumulate dumps forever.
+    $offsiteDumps = Get-ChildItem -Path $OffsiteDir -Filter "hariharan-$DbName-*.dump" -File |
+        Sort-Object LastWriteTime -Descending
+    $oldOffsite = $offsiteDumps | Select-Object -Skip $Keep
+    foreach ($old in $oldOffsite) {
+        Remove-Item $old.FullName -Force
+        Write-Host "[backup] Removed old offsite backup: $($old.Name)"
+    }
 }
 
 $remaining = @(Get-ChildItem -Path $BackupDir -Filter "*.dump" -File).Count

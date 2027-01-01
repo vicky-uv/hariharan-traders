@@ -1,3 +1,4 @@
+import os
 from datetime import date
 from typing import Literal
 from fastapi import FastAPI, Depends, HTTPException, Query, Request
@@ -57,9 +58,21 @@ from .services import (
 
 app = FastAPI(title="Hariharan Traders API", version="0.5.0")
 
+
+def _cors_origins() -> list[str]:
+    # Comma-separated allowed browser origins. The app is normally used
+    # same-origin through the Next.js /api-proxy rewrite, so this only matters
+    # for direct cross-origin API clients. Default keeps local dev working.
+    raw = os.getenv("CORS_ORIGINS", "http://localhost:3000")
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or ["http://localhost:3000"]
+
+
+CORS_ORIGINS = _cors_origins()
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -78,16 +91,21 @@ PUBLIC_PATHS = {
 }
 
 
-def _auth_error_response(status_code: int, detail: str) -> JSONResponse:
+def _auth_error_response(request: Request, status_code: int, detail: str) -> JSONResponse:
     # The auth middleware runs outside CORSMiddleware's response handling for
-    # short-circuited requests, so add the dev origin header explicitly.
+    # short-circuited requests, so add the allowed origin header explicitly.
+    headers: dict[str, str] = {}
+    origin = request.headers.get("origin")
+    if origin and origin in CORS_ORIGINS:
+        headers = {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Vary": "Origin",
+        }
     return JSONResponse(
         status_code=status_code,
         content={"detail": detail},
-        headers={
-            "Access-Control-Allow-Origin": "http://localhost:3000",
-            "Access-Control-Allow-Credentials": "true",
-        },
+        headers=headers,
     )
 
 
@@ -105,7 +123,7 @@ async def auth_and_audit_middleware(request: Request, call_next):
         try:
             staff = authenticate_token(request.headers.get("authorization"))
         except AuthError as exc:
-            return _auth_error_response(exc.status_code, exc.detail)
+            return _auth_error_response(request, exc.status_code, exc.detail)
         request.state.staff = staff
 
     decision = None
@@ -118,9 +136,9 @@ async def auth_and_audit_middleware(request: Request, call_next):
         except (IndexError, ValueError):
             path_business_id = None
         if path_business_id is None or path_business_id != staff.business_id:
-            return _auth_error_response(404, "Business not found")
+            return _auth_error_response(request, 404, "Business not found")
         if decision is not None and not has_permission(staff.role, decision.permission):
-            return _auth_error_response(403, "Your staff role cannot perform this action.")
+            return _auth_error_response(request, 403, "Your staff role cannot perform this action.")
 
     response = await call_next(request)
 
