@@ -1,5 +1,10 @@
 # Hybrid shop deployment runbook
 
+> **Choosing the target?** If you have not yet checked the shop's internet,
+> power and existing hardware, start with
+> [`shop-assessment.md`](shop-assessment.md) — it decides local mini-PC vs
+> cloud and what hardware to buy. This runbook covers the local/hybrid target.
+
 This is the recommended way to run Hariharan Traders for a real shop: the whole
 stack runs on a PC/mini-PC **inside the shop**, so billing keeps working when
 the shop internet goes down. Daily database dumps are copied off the machine

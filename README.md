@@ -86,8 +86,10 @@ It runs production images (no reload/dev server), publishes **only** Caddy on
 port 80, keeps Postgres and the API internal, adds health checks, log rotation
 and `restart: always`, and includes an optional Cloudflare Tunnel service.
 The full cutover, data-migration, backup, Tailscale/tunnel and update runbook
-is in **[`docs/deploy-hybrid.md`](docs/deploy-hybrid.md)**. Linux shops can use
-`scripts/backup-db.sh` with cron.
+is in **[`docs/deploy-hybrid.md`](docs/deploy-hybrid.md)**. Not sure whether the
+shop needs an in-shop PC or a cloud server? Take
+**[`docs/shop-assessment.md`](docs/shop-assessment.md)** to the shop first.
+Linux shops can use `scripts/backup-db.sh` with cron.
 
 ## Testing
 
