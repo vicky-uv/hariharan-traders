@@ -22,15 +22,18 @@ A multi-business-ready starter for a rice trading operations system.
 
 ## Important implementation notes
 1. This is a development scaffold, not a production-ready accounting or inventory system.
-2. Authentication/authorization, supplier purchase bills/payables, audit logging, and
-   idempotent website-order ingestion are the main remaining gaps. (Payment allocation,
+2. Staff authentication with owner/manager/cashier roles and an append-only audit log are
+   implemented. Supplier purchase bills/payables, expenses/cash-up, and idempotent
+   website-order ingestion are the main remaining functional gaps. (Payment allocation,
    stock reservation/locking, opening customer balances, stocktake adjustments, automated
    backups and the core billing flows are implemented and covered by tests.)
 3. Website integration is deliberately not hardcoded. Inspect the existing website/admin system first.
-4. All stock quantities are represented as integer sellable packs per SKU; pack size in kg is stored
-   on the SKU. The inventory ledger records signed pack quantities. Total kg is derived from pack size.
-5. Core money/stock paths have tests and automated backups are included, but add authentication
-   and the remaining production-hardening items before exposing the system beyond the shop PC.
+4. Stock is dual-unit: sealed bags (`quantity_change_packs`) plus a loose-bin kg balance
+   (`quantity_change_kg`). Opening a bag posts packs `-n` and kg `+n * pack_size_kg` (net kg
+   conserved); bag lines and loose-kg lines are both billed and returned by weight.
+5. Core money/stock/auth paths have tests and automated backups are included. Rotate the
+   `AUTH_SECRET` in `.env`, keep Next.js patched, and finish the remaining hardening before
+   exposing the system beyond the shop PC.
 
 ## Go-live data setup
 
@@ -91,6 +94,36 @@ docker compose run --rm api sh -c \
 The test database (`hariharan_test`) is isolated from the development database.
 `backend/conftest.py` rewrites `DATABASE_URL` to that database and refuses to run
 if the resolved database is not the dedicated test database.
+
+### Browser E2E checks (OpenCode in-app browser)
+
+The UI can be driven through the OpenCode in-app browser (`tools.browser.*` in Code Mode).
+Earlier flakiness (60 s timeouts, `No open tabs`, `browser.document_changed`) came from
+reusing stale tab IDs and acting on a tab that had hibernated/woken — not from the app.
+Reliable pattern:
+
+1. Always resolve a live tab with `tabs.list()` (or `tabs.open`) inside the same run; never
+   reuse a tab ID from an earlier session.
+2. After `open`/`navigate`, re-inspect with `snapshot({ tabID, interactive: true })` before
+   `click`/`fill`/`evaluate`. On `document_changed` / hibernation / disconnect, re-snapshot
+   and retry the action once.
+3. Wait for a real condition (`wait({ text | selector, timeout })`) instead of fixed sleeps;
+   `wait` caps at 30 s, so the Next dev server's first route compile (~10–15 s) fits.
+4. Use the `tabID` explicitly on every call; refs (`@e12`) expire after navigation/DOM change.
+
+```js
+const list = await tools.browser.tabs.list();
+const tabID = list.tabs[0]?.id ?? (await tools.browser.tabs.open({ url: "http://localhost:3000/" })).id;
+await tools.browser.snapshot({ tabID, interactive: true }); // wake + get fresh refs
+await tools.browser.wait({ tabID, text: "Sign in", timeout: 30000 });
+```
+
+App-specific notes: the shop UI is at `http://localhost:3000` (API proxy `/api-proxy` →
+`api:8000`). Every screen except first-run setup/login now requires a staff login. For an
+automated pass, create a clearly-labelled temporary owner with the app's own
+`app.security.hash_secret`, drive the UI, then delete that `staff_users` row and its
+`audit_logs` rows — never delete the owner/manager/cashier accounts the shop created.
+`favicon.ico` 404s and the Next dev-tools button are harmless.
 
 ## List pagination
 
